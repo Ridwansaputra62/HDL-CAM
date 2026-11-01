@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:haidilao_cam/core/services/app_settings_service.dart';
-import 'package:haidilao_cam/core/services/theme_service.dart';
-import 'package:haidilao_cam/core/theme/app_theme.dart';
-import 'package:haidilao_cam/screens/splash_screen.dart';
+import 'package:hdl_cam/core/services/app_route_observer.dart';
+import 'package:hdl_cam/core/services/app_settings_service.dart';
+import 'package:hdl_cam/core/services/brand_asset_service.dart';
+import 'package:hdl_cam/core/services/theme_service.dart';
+import 'package:hdl_cam/core/theme/app_theme.dart';
+import 'package:hdl_cam/screens/splash_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -19,16 +21,14 @@ Future<void> main() async {
   await initializeDateFormatting('zh', null);
   await EasyLocalization.ensureInitialized();
 
-  // Initialize Theme Service & App Settings
+  // Initialize Theme Service, Brand Assets & App Settings
   await ThemeService.init();
+  await BrandAssetService.init();
   await AppSettingsService.init();
 
-  // Allow all orientations for camera rotation UX
+  // Lock interface to portraitUp so camera page and layout never rotate
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
-    DeviceOrientation.portraitDown,
-    DeviceOrientation.landscapeLeft,
-    DeviceOrientation.landscapeRight,
   ]);
 
   runApp(
@@ -36,13 +36,14 @@ Future<void> main() async {
       supportedLocales: const [Locale('id'), Locale('en'), Locale('zh')],
       path: 'assets/translations',
       fallbackLocale: const Locale('id'),
-      child: const HaidilaoCameraApp(),
+      startLocale: const Locale('id'),
+      child: const HdlCameraApp(),
     ),
   );
 }
 
-class HaidilaoCameraApp extends StatelessWidget {
-  const HaidilaoCameraApp({super.key});
+class HdlCameraApp extends StatelessWidget {
+  const HdlCameraApp({super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -50,8 +51,9 @@ class HaidilaoCameraApp extends StatelessWidget {
       valueListenable: ThemeService.themeNotifier,
       builder: (context, currentThemeMode, child) {
         return MaterialApp(
-          title: 'HI CAM',
+          title: 'HDL-CAM',
           debugShowCheckedModeBanner: false,
+          navigatorObservers: [appRouteObserver],
           theme: AppTheme.lightTheme,
           darkTheme: AppTheme.darkTheme,
           themeMode: currentThemeMode,

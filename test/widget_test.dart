@@ -1,9 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:haidilao_cam/main.dart';
+import 'package:hdl_cam/main.dart';
 
 void main() {
-  testWidgets('Haidilao Camera App smoke test', (WidgetTester tester) async {
-    await tester.pumpWidget(const HaidilaoCameraApp());
-    expect(find.byType(HaidilaoCameraApp), findsOneWidget);
+  testWidgets('HDL-CAM App smoke test', (WidgetTester tester) async {
+    await tester.pumpWidget(const HdlCameraApp());
+    expect(find.byType(HdlCameraApp), findsOneWidget);
   });
 }

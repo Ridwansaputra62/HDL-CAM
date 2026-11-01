@@ -1,8 +1,12 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:haidilao_cam/core/models/watermarked_photo.dart';
-import 'package:haidilao_cam/core/services/watermark_service.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path/path.dart' as p;
+import 'package:hdl_cam/core/models/watermarked_photo.dart';
+import 'package:hdl_cam/core/services/watermark_service.dart';
+import 'package:hdl_cam/core/services/watermark_queue_service.dart';
+import 'package:hdl_cam/core/services/video_watermark_service.dart';
 
 enum PhotoFilter {
   today,      // Hari Ini / Today / 今天
@@ -28,6 +32,8 @@ extension PhotoFilterExtension on PhotoFilter {
 
 
 class PhotoStorageService {
+  static bool _migrated = false;
+
   /// Alias for loadPhotos
   static Future<List<WatermarkedPhoto>> getPhotos() => loadPhotos();
 
@@ -35,10 +41,30 @@ class PhotoStorageService {
   static Future<List<WatermarkedPhoto>> loadPhotos() async {
     final List<WatermarkedPhoto> photos = [];
     try {
-      final Directory dir = await WatermarkService.getHaidilaoCameraDirectory();
+      final Directory dir = await WatermarkService.getHdlCameraDirectory();
 
       if (!dir.existsSync()) {
-        return photos;
+        dir.createSync(recursive: true);
+      }
+
+      if (!_migrated && Platform.isAndroid) {
+        _migrated = true;
+        try {
+          final Directory oldDir = Directory('/storage/emulated/0/Pictures/HDL-CAM');
+          if (oldDir.existsSync()) {
+            for (var entity in oldDir.listSync()) {
+              if (entity is File) {
+                final String name = p.basename(entity.path);
+                final File target = File(p.join(dir.path, name));
+                if (!target.existsSync()) {
+                  try {
+                    entity.copySync(target.path);
+                  } catch (_) {}
+                }
+              }
+            }
+          }
+        } catch (_) {}
       }
 
       final List<FileSystemEntity> entities = dir.listSync();
@@ -57,19 +83,13 @@ class PhotoStorageService {
           if (isPhoto || isVideo) {
             try {
               final FileStat stat = entity.statSync();
-              final String filename = entity.path.split(Platform.pathSeparator).last;
-              
-              // Extract branch name or metadata from filename or default
-              String branch = 'Haidilao Store';
-              if (filename.contains('HDL_')) {
-                branch = 'Haidilao Official';
-              }
+              const String branch = 'HDL-CAM Official';
 
               photos.add(WatermarkedPhoto(
                 id: entity.path,
                 path: entity.path,
                 dateTaken: stat.modified,
-                locationText: 'Haidilao Store Area',
+                locationText: 'HDL-CAM',
                 branchName: branch,
                 fileSize: stat.size,
               ));
@@ -86,7 +106,14 @@ class PhotoStorageService {
       debugPrint('Error loading photos from disk: $e');
     }
 
-    return photos;
+    final pending = WatermarkQueueService.getPendingPhotos();
+    final pendingPaths = <String>{};
+    for (final p in pending) {
+      pendingPaths.add(p.path);
+      if (p.previewPath != null) pendingPaths.add(p.previewPath!);
+    }
+    final existingPhotos = photos.where((p) => !pendingPaths.contains(p.path)).toList();
+    return [...pending, ...existingPhotos];
   }
 
   /// Filters a list of photos according to the selected filter type.
@@ -125,8 +152,9 @@ class PhotoStorageService {
 
         // 1. Delete physical file in public Pictures album locations
         final List<String> possiblePublicPaths = [
-          '/storage/emulated/0/Pictures/HaidilaoCamera/$filename',
-          '/storage/emulated/0/Pictures/Haidilao Camera/$filename',
+          '/storage/emulated/0/Pictures/HDL-CAM/$filename',
+          '/storage/emulated/0/Pictures/HdlCamera/$filename',
+          '/storage/emulated/0/Pictures/HDL-CAM/$filename',
           '/storage/emulated/0/Pictures/HI CAM/$filename',
         ];
 
@@ -164,5 +192,70 @@ class PhotoStorageService {
       }
     }
     return deletedCount;
+  }
+
+  /// Imports photos or videos from external device gallery into HdlCamera directory.
+  static Future<List<WatermarkedPhoto>> importMediaFiles(List<XFile> pickedFiles) async {
+    final List<WatermarkedPhoto> imported = [];
+    if (pickedFiles.isEmpty) return imported;
+
+    try {
+      final Directory targetDir = await WatermarkService.getHdlCameraDirectory();
+      if (!targetDir.existsSync()) {
+        targetDir.createSync(recursive: true);
+      }
+
+      int index = 0;
+      for (final picked in pickedFiles) {
+        try {
+          final File sourceFile = File(picked.path);
+          if (!sourceFile.existsSync()) continue;
+
+          final String originalExt = p.extension(picked.path).toLowerCase();
+          final bool isVideo = originalExt == '.mp4' ||
+              originalExt == '.mov' ||
+              originalExt == '.m4v' ||
+              originalExt == '.mkv' ||
+              originalExt == '.3gp';
+
+          final String ext = isVideo ? '.mp4' : (originalExt.isNotEmpty ? originalExt : '.jpg');
+          final DateTime now = DateTime.now();
+          final String timestamp = DateFormat('yyyyMMdd_HHmmss').format(now);
+          final String uniqueId = '${now.millisecondsSinceEpoch}_$index';
+          final String prefix = isVideo ? 'VID_IMPORT' : 'IMG_IMPORT';
+          final String targetFileName = '${prefix}_${timestamp}_$uniqueId$ext';
+          final File destFile = File(p.join(targetDir.path, targetFileName));
+
+          // Copy file to app's dedicated camera directory
+          await sourceFile.copy(destFile.path);
+
+          // If video, generate companion video thumbnail for grid display
+          if (isVideo) {
+            try {
+              await VideoWatermarkService.getVideoThumbnail(destFile.path);
+            } catch (e) {
+              debugPrint('Error generating thumbnail for imported video: $e');
+            }
+          }
+
+          final FileStat stat = destFile.statSync();
+          imported.add(WatermarkedPhoto(
+            id: destFile.path,
+            path: destFile.path,
+            dateTaken: now,
+            locationText: 'HDL-CAM',
+            branchName: 'HDL-CAM Official',
+            fileSize: stat.size,
+          ));
+          index++;
+        } catch (e) {
+          debugPrint('Error importing single media file ${picked.path}: $e');
+        }
+      }
+    } catch (e) {
+      debugPrint('Error during importMediaFiles: $e');
+    }
+
+    return imported;
   }
 }

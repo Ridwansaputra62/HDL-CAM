@@ -1,6 +1,6 @@
 import 'dart:convert';
-import 'package:haidilao_cam/core/models/photo_crop_data.dart';
-import 'package:haidilao_cam/core/models/watermarked_photo.dart';
+import 'package:hdl_cam/core/models/photo_crop_data.dart';
+import 'package:hdl_cam/core/models/watermarked_photo.dart';
 
 class ChecklistItem {
   final String id;
@@ -98,7 +98,7 @@ class BlueCardData {
 
   BlueCardData({
     this.title = 'LAPORAN GENERAL CLEANING',
-    this.storeName = 'Haidilao Night Shift',
+    this.storeName = 'Store Night Shift',
     this.picName = '',
     this.dateText = '',
     this.noteText = '',

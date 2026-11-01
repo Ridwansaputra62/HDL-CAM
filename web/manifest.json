@@ -1,6 +1,6 @@
 {
-    "name": "haidilao_cam",
-    "short_name": "haidilao_cam",
+    "name": "HDL-CAM",
+    "short_name": "HDL-CAM",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Haidilao Cam</string>
+	<string>HDL-CAM</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>haidilao_cam</string>
+	<string>store_audit_cam</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -55,7 +55,7 @@
 	<string>Aplikasi ini memerlukan akses untuk menyimpan foto hasil jepretan ke galeri perangkat Anda.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Aplikasi ini memerlukan akses lokasi untuk menyematkan watermark lokasi pada foto.</string>
-	<key>NSLocationAlwaysUsageDescription</key>
-	<string>Aplikasi ini memerlukan akses lokasi untuk menyematkan watermark lokasi pada foto.</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 </dict>
 </plist>

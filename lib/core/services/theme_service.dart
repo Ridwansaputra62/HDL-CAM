@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ThemeService {
-  static const String _themePrefKey = 'haidilao_app_theme_mode';
+  static const String _themePrefKey = 'hdl_app_theme_mode';
 
   /// Reactive notifier for global app ThemeMode (Default: Light per user request)
   static final ValueNotifier<ThemeMode> themeNotifier = ValueNotifier<ThemeMode>(ThemeMode.light);

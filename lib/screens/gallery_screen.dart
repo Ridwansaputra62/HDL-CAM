@@ -1,13 +1,23 @@
+import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path/path.dart' as p;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:haidilao_cam/core/models/watermarked_photo.dart';
-import 'package:haidilao_cam/core/services/locale_service.dart';
-import 'package:haidilao_cam/core/services/photo_storage_service.dart';
-import 'package:haidilao_cam/core/theme/app_theme.dart';
-import 'package:haidilao_cam/screens/collage_screen.dart';
-import 'package:haidilao_cam/screens/photo_view_screen.dart';
+import 'package:hdl_cam/core/models/watermarked_photo.dart';
+import 'package:hdl_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/photo_storage_service.dart';
+import 'package:hdl_cam/core/services/watermark_queue_service.dart';
+import 'package:hdl_cam/core/theme/app_theme.dart';
+import 'package:hdl_cam/screens/collage_screen.dart';
+import 'package:hdl_cam/screens/photo_view_screen.dart';
+import 'package:hdl_cam/screens/photo_edit_screen.dart';
+import 'package:hdl_cam/screens/video_edit_screen.dart';
+import 'package:hdl_cam/core/services/video_watermark_service.dart';
+
+enum ImportMediaType { all, photos, videos }
 
 class GalleryScreen extends StatefulWidget {
   final List<WatermarkedPhoto>? initialSelectedPhotos;
@@ -33,6 +43,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
   final Set<String> _selectedPhotoIds = {};
 
   bool _isLoading = true;
+  StreamSubscription? _taskCompletedSubscription;
 
   @override
   void initState() {
@@ -45,10 +56,26 @@ class _GalleryScreenState extends State<GalleryScreen> {
       _isSelectionMode = true;
     }
     _loadGallery();
+
+    // Auto-update gallery seamlessly when background watermarks finish processing
+    _taskCompletedSubscription = WatermarkQueueService.onTaskCompleted.stream.listen((_) {
+      if (mounted) {
+        _loadGallery(silent: true);
+      }
+    });
   }
 
-  Future<void> _loadGallery() async {
-    setState(() => _isLoading = true);
+  @override
+  void dispose() {
+    _taskCompletedSubscription?.cancel();
+    super.dispose();
+  }
+
+  static final Set<String> _checkedThumbnails = {};
+  static final Map<String, String> _videoDurationsCache = {};
+
+  Future<void> _loadGallery({bool silent = false}) async {
+    if (!silent) setState(() => _isLoading = true);
     final photos = await PhotoStorageService.loadPhotos();
     if (mounted) {
       setState(() {
@@ -56,6 +83,60 @@ class _GalleryScreenState extends State<GalleryScreen> {
         _applyFilter(_selectedFilter);
         _isLoading = false;
       });
+      _refreshCollageVideoThumbnails();
+      _loadVideoDurations();
+    }
+  }
+
+  /// Automatically fetches and caches durations for all video items in the gallery
+  Future<void> _loadVideoDurations() async {
+    bool hasUpdates = false;
+    for (final photo in _allPhotos) {
+      if (photo.isVideo && !_videoDurationsCache.containsKey(photo.path)) {
+        final durationMs = await VideoWatermarkService.getVideoDurationMs(photo.path);
+        if (durationMs != null && durationMs > 0) {
+          _videoDurationsCache[photo.path] = VideoWatermarkService.formatDurationMs(durationMs);
+          hasUpdates = true;
+        }
+      }
+    }
+    if (hasUpdates && mounted) {
+      setState(() {});
+    }
+  }
+
+  /// Automatically ensures all collage videos have real, vivid thumbnails extracted at 0.5s instead of white frames
+  Future<void> _refreshCollageVideoThumbnails() async {
+    bool needRebuild = false;
+    for (final photo in _allPhotos) {
+      if (photo.isVideo) {
+        final String lower = photo.path.toLowerCase();
+        final bool isCollage = lower.contains('kolase') || lower.contains('collage');
+        if (isCollage && !_checkedThumbnails.contains(photo.path)) {
+          _checkedThumbnails.add(photo.path);
+          final dotIndex = photo.path.lastIndexOf('.');
+          if (dotIndex != -1) {
+            final thumbCandidate = '${photo.path.substring(0, dotIndex)}_thumb.jpg';
+            final thumbFile = File(thumbCandidate);
+
+            // If thumbnail does not exist or was small/old white frame (< 30KB)
+            final bool shouldRegenerate = !thumbFile.existsSync() || thumbFile.lengthSync() < 30000;
+            if (shouldRegenerate) {
+              final newThumb = await VideoWatermarkService.getVideoThumbnail(
+                photo.path,
+                forceRegenerate: true,
+              );
+              if (newThumb != null && File(newThumb).existsSync()) {
+                imageCache.evict(FileImage(File(newThumb)));
+                needRebuild = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (needRebuild && mounted) {
+      setState(() {});
     }
   }
 
@@ -69,20 +150,6 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   void _toggleSelectPhoto(String id) {
-    if (widget.isPickerMode) {
-      final photo = _allPhotos.firstWhere((p) => p.id == id, orElse: () => _filteredPhotos.first);
-      if (photo.isVideo) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Kolase/Template hanya mendukung foto 📸'),
-            duration: Duration(seconds: 1),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-        return;
-      }
-    }
     setState(() {
       if (_selectedPhotoIds.contains(id)) {
         _selectedPhotoIds.remove(id);
@@ -120,7 +187,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
     try {
       await Share.shareXFiles(
         xFiles,
-        text: 'Foto dari HI CAM 📸',
+        text: 'Foto dari HDL-CAM 📸',
       );
     } catch (e) {
       debugPrint('Error sharing photos: $e');
@@ -270,7 +337,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                       ),
                                     ),
 
-                                    // Date Stamp Label
+                                    // Date Stamp & Duration Label
                                     Positioned(
                                       bottom: 4,
                                       left: 4,
@@ -282,7 +349,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                           borderRadius: BorderRadius.circular(4),
                                         ),
                                         child: Text(
-                                          LocaleService.time(photo.dateTaken),
+                                          (photo.isVideo && _videoDurationsCache[photo.path] != null)
+                                              ? '${LocaleService.time(photo.dateTaken)} • ${_videoDurationsCache[photo.path]}'
+                                              : LocaleService.time(photo.dateTaken),
                                           style: GoogleFonts.inter(
                                             color: Colors.white,
                                             fontSize: 10,
@@ -344,7 +413,6 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   Future<void> _confirmDeletePhotos(List<WatermarkedPhoto> photosToDelete) async {
-    final messenger = ScaffoldMessenger.of(context);
     final count = await PhotoStorageService.deletePhotos(photosToDelete);
     if (mounted) {
       _selectedPhotoIds.clear();
@@ -352,23 +420,307 @@ class _GalleryScreenState extends State<GalleryScreen> {
       await _loadGallery();
 
       if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(
-          backgroundColor: AppTheme.surfaceDark,
-          content: Row(
-            children: [
-              const Icon(Icons.delete_forever, color: AppTheme.haidilaoGold),
-              const SizedBox(width: 12),
-              Text(
-                'gallery.delete_success'.tr(namedArgs: {'count': '$count'}),
-                style: GoogleFonts.outfit(color: Colors.white),
-              ),
-            ],
-          ),
-          behavior: SnackBarBehavior.floating,
-        ),
+      AppTheme.showCustomAlert(
+        context,
+        message: 'gallery.delete_success'.tr(namedArgs: {'count': '$count'}),
+        icon: Icons.delete_outline_rounded,
       );
     }
+  }
+
+  void _showImportMediaDialog() {
+    final Color surfaceColor = AppTheme.getSurfaceColor(context);
+    final Color cardColor = AppTheme.getCardColor(context);
+    final Color textPrimary = AppTheme.getTextPrimary(context);
+    final Color textSecondary = AppTheme.getTextSecondary(context);
+    final Color goldColor = AppTheme.getGoldColor(context);
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: surfaceColor,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Drag handle
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 16),
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                // Header
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: goldColor.withOpacity(0.18),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(Icons.add_photo_alternate_rounded, color: goldColor, size: 24),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'gallery.import_dialog_title'.trSafe(),
+                            style: GoogleFonts.outfit(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: textPrimary,
+                            ),
+                          ),
+                          Text(
+                            'gallery.import_dialog_desc'.trSafe(),
+                            style: GoogleFonts.inter(
+                              fontSize: 12,
+                              color: textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      icon: Icon(Icons.close, color: textSecondary),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+
+                // Option 1: Foto & Video Sekaligus
+                _buildImportOptionTile(
+                  icon: Icons.perm_media_rounded,
+                  iconColor: goldColor,
+                  title: 'gallery.import_media_all'.trSafe(),
+                  subtitle: 'gallery.import_media_all_desc'.trSafe(),
+                  cardColor: cardColor,
+                  textPrimary: textPrimary,
+                  textSecondary: textSecondary,
+                  onTap: () => _importMedia(ImportMediaType.all),
+                ),
+                const SizedBox(height: 10),
+
+                // Option 2: Foto Saja
+                _buildImportOptionTile(
+                  icon: Icons.photo_library_rounded,
+                  iconColor: Colors.lightBlueAccent,
+                  title: 'gallery.import_photos_only'.trSafe(),
+                  subtitle: 'gallery.import_photos_only_desc'.trSafe(),
+                  cardColor: cardColor,
+                  textPrimary: textPrimary,
+                  textSecondary: textSecondary,
+                  onTap: () => _importMedia(ImportMediaType.photos),
+                ),
+                const SizedBox(height: 10),
+
+                // Option 3: Video Saja
+                _buildImportOptionTile(
+                  icon: Icons.video_library_rounded,
+                  iconColor: Colors.redAccent,
+                  title: 'gallery.import_videos_only'.trSafe(),
+                  subtitle: 'gallery.import_videos_only_desc'.trSafe(),
+                  cardColor: cardColor,
+                  textPrimary: textPrimary,
+                  textSecondary: textSecondary,
+                  onTap: () => _importMedia(ImportMediaType.videos),
+                ),
+                const SizedBox(height: 14),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildImportOptionTile({
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required Color cardColor,
+    required Color textPrimary,
+    required Color textSecondary,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: cardColor,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.white.withOpacity(0.08)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: iconColor.withOpacity(0.16),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, color: iconColor, size: 22),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: GoogleFonts.outfit(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: GoogleFonts.inter(
+                        fontSize: 11,
+                        color: textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, color: textSecondary, size: 20),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _importMedia(ImportMediaType type) async {
+    Navigator.pop(context); // close modal sheet
+    try {
+      final ImagePicker picker = ImagePicker();
+      List<XFile> picked = [];
+
+      if (type == ImportMediaType.all) {
+        picked = await picker.pickMultipleMedia();
+      } else if (type == ImportMediaType.photos) {
+        picked = await picker.pickMultiImage();
+      } else if (type == ImportMediaType.videos) {
+        try {
+          final all = await picker.pickMultipleMedia();
+          picked = all.where((f) {
+            final ext = p.extension(f.path).toLowerCase();
+            return ext == '.mp4' || ext == '.mov' || ext == '.m4v' || ext == '.mkv';
+          }).toList();
+          if (picked.isEmpty && all.isEmpty) {
+            final single = await picker.pickVideo(source: ImageSource.gallery);
+            if (single != null) picked = [single];
+          }
+        } catch (_) {
+          final single = await picker.pickVideo(source: ImageSource.gallery);
+          if (single != null) picked = [single];
+        }
+      }
+
+      if (picked.isEmpty) return;
+
+      if (!mounted) return;
+      _showImportLoadingDialog();
+
+      final List<WatermarkedPhoto> imported = await PhotoStorageService.importMediaFiles(picked);
+
+      if (mounted) {
+        // Dismiss loading dialog safely
+        Navigator.of(context, rootNavigator: true).pop();
+
+        if (imported.isNotEmpty) {
+          await _loadGallery();
+          if (!mounted) return;
+
+          setState(() {
+            _isSelectionMode = true;
+            for (final p in imported) {
+              _selectedPhotoIds.add(p.id);
+            }
+          });
+
+          AppTheme.showCustomAlert(
+            context,
+            message: 'gallery.import_success'.trSafe(namedArgs: {'count': '${imported.length}'}),
+            icon: Icons.check_circle_rounded,
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('Error importing media: $e');
+      if (mounted) {
+        try {
+          Navigator.of(context, rootNavigator: true).pop();
+        } catch (_) {}
+        AppTheme.showCustomAlert(
+          context,
+          message: 'gallery.import_failed'.trSafe(namedArgs: {'error': e.toString()}),
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    }
+  }
+
+  void _showImportLoadingDialog() {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        return PopScope(
+          canPop: false,
+          child: Dialog(
+            backgroundColor: AppTheme.getSurfaceColor(context),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+              child: Row(
+                children: [
+                  const SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: CircularProgressIndicator(color: AppTheme.primaryRed, strokeWidth: 2.6),
+                  ),
+                  const SizedBox(width: 18),
+                  Expanded(
+                    child: Text(
+                      'gallery.importing_media'.trSafe(),
+                      style: GoogleFonts.inter(
+                        color: AppTheme.getTextPrimary(context),
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -393,6 +745,20 @@ class _GalleryScreenState extends State<GalleryScreen> {
           onPressed: () => Navigator.pop(context),
         ),
         actions: [
+          // Button to import photo/video from device gallery
+          IconButton(
+            tooltip: 'gallery.import_dialog_title'.trSafe(),
+            icon: Container(
+              padding: const EdgeInsets.all(5),
+              decoration: BoxDecoration(
+                color: goldColor.withOpacity(0.18),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: goldColor.withOpacity(0.6), width: 1.2),
+              ),
+              child: Icon(Icons.add_photo_alternate_rounded, color: goldColor, size: 20),
+            ),
+            onPressed: _showImportMediaDialog,
+          ),
           if (_filteredPhotos.isNotEmpty) ...[
             TextButton(
               onPressed: () {
@@ -507,22 +873,25 @@ class _GalleryScreenState extends State<GalleryScreen> {
                         itemBuilder: (context, index) {
                           final photo = _filteredPhotos[index];
                           final isSelected = _selectedPhotoIds.contains(photo.id);
+                          final String? durationStr = photo.isVideo ? _videoDurationsCache[photo.path] : null;
                           final bool isLongImage = photo.path.toLowerCase().contains('kolase') ||
                               photo.path.toLowerCase().contains('collage') ||
                               photo.path.toLowerCase().contains('long');
 
                           return GestureDetector(
                             onTap: () {
-                              if (_isSelectionMode && !widget.isPickerMode) {
-                                _toggleSelectPhoto(photo.id);
+                              if (_isSelectionMode) {
+                                if (!photo.isProcessing) {
+                                  _toggleSelectPhoto(photo.id);
+                                }
                               } else {
                                 Navigator.push(
                                   context,
                                   MaterialPageRoute(
                                     builder: (context) => PhotoViewScreen(
-                                      photo: photo,
-                                      onDelete: () async {
-                                        await PhotoStorageService.deletePhotos([photo]);
+                                      photos: _filteredPhotos,
+                                      initialIndex: index,
+                                      onDelete: () {
                                         _loadGallery();
                                       },
                                     ),
@@ -531,7 +900,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
                               }
                             },
                             onLongPress: () {
-                              _toggleSelectPhoto(photo.id);
+                              if (!photo.isProcessing) {
+                                _toggleSelectPhoto(photo.id);
+                              }
                             },
                             child: Stack(
                               children: [
@@ -541,7 +912,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                     borderRadius: BorderRadius.circular(10),
                                     color: Colors.black26,
                                     border: isSelected
-                                        ? Border.all(color: AppTheme.haidilaoGold, width: 3)
+                                        ? Border.all(color: AppTheme.hdlGold, width: 3)
                                         : null,
                                     image: (photo.hasThumbnail || !photo.isVideo)
                                         ? DecorationImage(
@@ -567,31 +938,57 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                     ),
                                   ),
 
-                                // Gradient Overlay for timestamp
+                                // Gradient Overlay for timestamp & video duration
                                 Positioned(
                                   bottom: 0,
                                   left: 0,
                                   right: 0,
                                   child: Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
                                     decoration: BoxDecoration(
                                       borderRadius: const BorderRadius.vertical(bottom: Radius.circular(10)),
                                       gradient: LinearGradient(
                                         begin: Alignment.bottomCenter,
                                         end: Alignment.topCenter,
                                         colors: [
-                                          Colors.black.withOpacity(0.8),
+                                          Colors.black.withOpacity(0.85),
                                           Colors.transparent,
                                         ],
                                       ),
                                     ),
-                                    child: Text(
-                                      LocaleService.galleryDateTime(photo.dateTaken),
-                                      style: GoogleFonts.inter(
-                                        color: Colors.white,
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w500,
-                                      ),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            LocaleService.galleryDateTime(photo.dateTaken),
+                                            style: GoogleFonts.inter(
+                                              color: Colors.white,
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.clip,
+                                          ),
+                                        ),
+                                        if (photo.isVideo && durationStr != null) ...[
+                                          const SizedBox(width: 4),
+                                          Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 12),
+                                              Text(
+                                                durationStr,
+                                                style: GoogleFonts.outfit(
+                                                  color: Colors.white,
+                                                  fontSize: 9.5,
+                                                  fontWeight: FontWeight.bold,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ],
+                                      ],
                                     ),
                                   ),
                                 ),
@@ -634,12 +1031,12 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                       decoration: BoxDecoration(
                                         color: Colors.black.withOpacity(0.8),
                                         borderRadius: BorderRadius.circular(6),
-                                        border: Border.all(color: AppTheme.haidilaoGold, width: 1),
+                                        border: Border.all(color: AppTheme.hdlGold, width: 1),
                                       ),
                                       child: Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
-                                          const Icon(Icons.swap_vert_rounded, color: AppTheme.haidilaoGold, size: 12),
+                                          const Icon(Icons.swap_vert_rounded, color: AppTheme.hdlGold, size: 12),
                                           const SizedBox(width: 3),
                                           Text(
                                             'common.long_image'.tr(),
@@ -653,6 +1050,54 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                       ),
                                     ),
                                   ),
+                                // Background processing overlay (blocked/loading indicator)
+                                if (photo.isProcessing)
+                                  Positioned.fill(
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(10),
+                                        color: Colors.black.withOpacity(0.60),
+                                      ),
+                                      child: Column(
+                                        mainAxisAlignment: MainAxisAlignment.center,
+                                        children: [
+                                          const SizedBox(
+                                            width: 22,
+                                            height: 22,
+                                            child: CircularProgressIndicator(
+                                              color: AppTheme.hdlGold,
+                                              strokeWidth: 2.2,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withOpacity(0.75),
+                                              borderRadius: BorderRadius.circular(6),
+                                              border: Border.all(color: AppTheme.hdlGold.withOpacity(0.8), width: 0.8),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const Icon(Icons.hourglass_top_rounded, color: AppTheme.hdlGold, size: 10),
+                                                const SizedBox(width: 3),
+                                                Text(
+                                                  'gallery.processing'.tr(),
+                                                  style: GoogleFonts.outfit(
+                                                    color: AppTheme.hdlGold,
+                                                    fontSize: 9,
+                                                    fontWeight: FontWeight.bold,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+
                                 // Checkbox Indicator
                                 if (_isSelectionMode)
                                   Positioned(
@@ -758,7 +1203,65 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     ),
                     const SizedBox(width: 8),
 
-                    // Button 2: BAGIKAN (SHARE)
+                    // Button 2: EDIT (When single item selected)
+                    if (!widget.isPickerMode && selectedCount == 1) ...[
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            boxShadow: [
+                              BoxShadow(
+                                color: const Color(0xFF5D0000).withOpacity(0.6),
+                                offset: const Offset(0, 3),
+                              ),
+                            ],
+                          ),
+                          child: ElevatedButton(
+                            style: _build3DRedButtonStyle(),
+                            onPressed: () async {
+                              final selected = _filteredPhotos
+                                  .firstWhere((p) => _selectedPhotoIds.contains(p.id));
+                              File? edited;
+                              if (selected.isVideo) {
+                                edited = await Navigator.push<File>(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) => VideoEditScreen(photo: selected),
+                                  ),
+                                );
+                              } else {
+                                edited = await Navigator.push<File>(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) => PhotoEditScreen(photo: selected),
+                                  ),
+                                );
+                              }
+                              if (edited != null && mounted) {
+                                _deselectAll();
+                                _loadGallery();
+                              }
+                            },
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.auto_fix_high_rounded, color: Colors.white, size: 18),
+                                const SizedBox(height: 2),
+                                FittedBox(
+                                  child: Text(
+                                    'gallery.edit_btn'.tr(),
+                                    style: GoogleFonts.outfit(fontWeight: FontWeight.bold, fontSize: 11, letterSpacing: 0.3),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+
+                    // Button 3: BAGIKAN (SHARE)
                     if (!widget.isPickerMode) ...[
                       const SizedBox(width: 8),
                       Expanded(
@@ -769,7 +1272,6 @@ class _GalleryScreenState extends State<GalleryScreen> {
                               BoxShadow(
                                 color: const Color(0xFF5D0000).withOpacity(0.6),
                                 offset: const Offset(0, 3),
-                                blurRadius: 0,
                               ),
                             ],
                           ),
@@ -832,6 +1334,19 @@ class _GalleryScreenState extends State<GalleryScreen> {
               ),
             )
           : null,
+      floatingActionButton: (!_isSelectionMode && _filteredPhotos.isNotEmpty)
+          ? FloatingActionButton.extended(
+              backgroundColor: AppTheme.primaryRed,
+              foregroundColor: Colors.white,
+              elevation: 4,
+              icon: const Icon(Icons.add_photo_alternate_rounded, color: Colors.white, size: 20),
+              label: Text(
+                'gallery.import_media_short'.trSafe(),
+                style: GoogleFonts.outfit(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              onPressed: _showImportMediaDialog,
+            )
+          : null,
     );
   }
 
@@ -865,6 +1380,22 @@ class _GalleryScreenState extends State<GalleryScreen> {
           Text(
             'gallery.no_photo_in_filter'.tr(namedArgs: {'filter': _selectedFilter.label}),
             style: GoogleFonts.inter(color: textSecondary, fontSize: 13),
+          ),
+          const SizedBox(height: 20),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryRed,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              elevation: 4,
+            ),
+            icon: const Icon(Icons.add_photo_alternate_rounded, size: 20),
+            label: Text(
+              'gallery.import_dialog_title'.trSafe(),
+              style: GoogleFonts.outfit(fontWeight: FontWeight.bold, fontSize: 14),
+            ),
+            onPressed: _showImportMediaDialog,
           ),
         ],
       ),

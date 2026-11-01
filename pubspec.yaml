@@ -1,5 +1,5 @@
-name: haidilao_cam
-description: "A new Flutter project."
+name: hdl_cam
+description: "HDL-CAM Application"
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -35,7 +35,7 @@ dependencies:
   camera: 0.10.5+5
   geolocator: 10.1.0
   geocoding: 2.1.1
-  intl: '>=0.18.1 <=0.19.0'
+  intl: '>=0.18.1 <1.0.0'
   path_provider: 2.1.1
   permission_handler: 11.0.1
   image: ^4.1.7
@@ -47,6 +47,9 @@ dependencies:
   easy_localization: ^3.0.8
   image_picker: ^1.0.8
   video_player: ^2.8.5
+  ffmpeg_kit_flutter_new: ^4.6.7
+  crypto: ^3.0.3
+  native_device_orientation: 2.0.2
 
 dev_dependencies:
   flutter_test:

@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.haidilao" "\0"
-            VALUE "FileDescription", "haidilao_cam" "\0"
+            VALUE "CompanyName", "com.hdl" "\0"
+            VALUE "FileDescription", "hdl_cam" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "haidilao_cam" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.haidilao. All rights reserved." "\0"
-            VALUE "OriginalFilename", "haidilao_cam.exe" "\0"
-            VALUE "ProductName", "haidilao_cam" "\0"
+            VALUE "InternalName", "hdl_cam" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 com.hdl. All rights reserved." "\0"
+            VALUE "OriginalFilename", "hdl_cam.exe" "\0"
+            VALUE "ProductName", "hdl_cam" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

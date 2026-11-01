@@ -2,11 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 class AppTheme {
-  // Haidilao Signature Color Palette
+  // HDL Brand Signature Color Palette
   static const Color primaryRed = Color(0xFFC62828);
   static const Color accentRed = Color(0xFFE53935);
-  static const Color haidilaoGold = Color(0xFFFFD700);
-  static const Color haidilaoGoldDark = Color(0xFFB8860B);
+  static const Color hdlGold = Color(0xFFFFD700);
+  static const Color hdlGoldDark = Color(0xFFB8860B);
 
   // Dark Theme Palette
   static const Color darkBackground = Color(0xFF121212);
@@ -58,7 +58,7 @@ class AppTheme {
   /// Helper to get gold accent color adapted for high contrast legibility
   static Color getGoldColor(BuildContext context) {
     return Theme.of(context).brightness == Brightness.dark
-        ? haidilaoGold
+        ? hdlGold
         : const Color(0xFFC67D00); // Rich high-contrast dark amber gold for light backgrounds
   }
 
@@ -68,7 +68,7 @@ class AppTheme {
       primaryColor: primaryRed,
       colorScheme: const ColorScheme.dark(
         primary: primaryRed,
-        secondary: haidilaoGold,
+        secondary: hdlGold,
         surface: surfaceDark,
         background: darkBackground,
         error: Colors.redAccent,
@@ -119,7 +119,7 @@ class AppTheme {
       primaryColor: primaryRed,
       colorScheme: const ColorScheme.light(
         primary: primaryRed,
-        secondary: haidilaoGoldDark,
+        secondary: hdlGoldDark,
         surface: surfaceLight,
         background: lightBackground,
         error: Colors.redAccent,
@@ -163,4 +163,55 @@ class AppTheme {
       ),
     );
   }
+
+  /// Displays a modern, elegant alert/snackBar matching the brand theme:
+  static void showCustomAlert(
+    BuildContext context, {
+    required String message,
+    IconData icon = Icons.check_circle_rounded,
+    Color iconColor = primaryRed,
+    Duration duration = const Duration(seconds: 2),
+  }) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        elevation: 6,
+        backgroundColor: Colors.white,
+        duration: duration,
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: primaryRed, width: 1.5),
+        ),
+        content: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: primaryRed.withOpacity(0.08),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(icon, color: iconColor, size: 18),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                message,
+                style: GoogleFonts.outfit(
+                  color: const Color(0xFF212121),
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
+

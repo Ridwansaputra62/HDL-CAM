@@ -5,12 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:haidilao_cam/core/models/photo_crop_data.dart';
-import 'package:haidilao_cam/core/models/watermarked_photo.dart';
-import 'package:haidilao_cam/core/services/watermark_service.dart';
+import 'package:hdl_cam/core/models/photo_crop_data.dart';
+import 'package:hdl_cam/core/models/watermarked_photo.dart';
+import 'package:hdl_cam/core/services/watermark_service.dart';
+import 'package:hdl_cam/core/services/video_watermark_service.dart';
 import 'package:image/image.dart' as img;
 import 'package:easy_localization/easy_localization.dart';
-import 'package:haidilao_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/brand_asset_service.dart';
 import 'package:path/path.dart' as p;
 
 enum CollageTemplateType {
@@ -95,14 +97,19 @@ class CollageService {
     PhotoSizeMode photoSizeMode = PhotoSizeMode.fullSize,
     Map<String, PhotoCropData>? photoCrops,
     Map<int, String>? rowNotes,
+    NoteMode noteMode = NoteMode.perRow,
+    Map<String, String>? photoNotes,
+    Map<int, TextAlign>? rowNoteAlignments,
+    Map<String, TextAlign>? photoNoteAlignments,
     String titleText = 'JUDUL',
     String subtitleText = 'SUB JUDUL',
     String descriptionText = 'DESKRIPSI',
     double titleFontSize = 44.0,
     double subtitleFontSize = 28.0,
     double descriptionFontSize = 20.0,
-    bool showSubtitle = true,
-    bool showDescription = true,
+    bool showTitle = true,
+    bool showSubtitle = false,
+    bool showDescription = false,
     bool showHeader = true,
     bool showFooter = true,
     double spacing = 12.0,
@@ -119,7 +126,17 @@ class CollageService {
       final List<WatermarkedPhoto> validPhotos = [];
 
       for (var photo in photos) {
-        final File file = File(photo.path);
+        String targetPath = photo.path;
+        if (photo.isVideo) {
+          String? tPath = photo.thumbnailPath;
+          if (!File(tPath).existsSync() || tPath == photo.path) {
+            tPath = await VideoWatermarkService.getVideoThumbnail(photo.path);
+          }
+          if (tPath != null && File(tPath).existsSync()) {
+            targetPath = tPath;
+          }
+        }
+        final File file = File(targetPath);
         if (!file.existsSync()) continue;
 
         final Uint8List rawBytes = await file.readAsBytes();
@@ -136,26 +153,23 @@ class CollageService {
 
       if (loadedUiImages.isEmpty) return null;
 
-      // Load Haidilao Photographer Panda Mascot Image
+      // Load Photographer Panda Mascot Image
       ui.Image? pandaUiImage;
       try {
-        final ByteData pandaData = await rootBundle.load('assets/images/haidilao_panda.png');
-        final Uint8List pandaBytes = pandaData.buffer.asUint8List();
+        final String pandaPath = BrandAssetService.activeCollageLogo;
+        Uint8List pandaBytes;
+        final File pandaFile = File(pandaPath);
+        if (pandaFile.existsSync()) {
+          pandaBytes = await pandaFile.readAsBytes();
+        } else {
+          final ByteData pandaData = await rootBundle.load(pandaPath);
+          pandaBytes = pandaData.buffer.asUint8List();
+        }
         final ui.Codec pandaCodec = await ui.instantiateImageCodec(pandaBytes);
         final ui.FrameInfo pandaFrame = await pandaCodec.getNextFrame();
         pandaUiImage = pandaFrame.image;
       } catch (e) {
-        try {
-          final File pandaFile = File('assets/images/haidilao_panda.png');
-          if (pandaFile.existsSync()) {
-            final Uint8List pandaBytes = await pandaFile.readAsBytes();
-            final ui.Codec pandaCodec = await ui.instantiateImageCodec(pandaBytes);
-            final ui.FrameInfo pandaFrame = await pandaCodec.getNextFrame();
-            pandaUiImage = pandaFrame.image;
-          }
-        } catch (err) {
-          debugPrint('Error loading panda asset: $err');
-        }
+        debugPrint('Error loading panda mascot: $e');
       }
 
       // 2. Render Collage according to selected Vertical Template Types (1 to 4 Columns)
@@ -167,12 +181,15 @@ class CollageService {
           photoSizeMode: photoSizeMode,
           photoCrops: photoCrops,
           rowNotes: rowNotes,
+          noteMode: noteMode,
+          photoNotes: photoNotes,
           titleText: titleText,
           subtitleText: subtitleText,
           descriptionText: descriptionText,
           titleFontSize: titleFontSize,
           subtitleFontSize: subtitleFontSize,
           descriptionFontSize: descriptionFontSize,
+          showTitle: showTitle,
           showSubtitle: showSubtitle,
           showDescription: showDescription,
           showHeader: showHeader,
@@ -193,12 +210,15 @@ class CollageService {
           photoSizeMode: photoSizeMode,
           photoCrops: photoCrops,
           rowNotes: rowNotes,
+          noteMode: noteMode,
+          photoNotes: photoNotes,
           titleText: titleText,
           subtitleText: subtitleText,
           descriptionText: descriptionText,
           titleFontSize: titleFontSize,
           subtitleFontSize: subtitleFontSize,
           descriptionFontSize: descriptionFontSize,
+          showTitle: showTitle,
           showSubtitle: showSubtitle,
           showDescription: showDescription,
           showHeader: showHeader,
@@ -211,24 +231,20 @@ class CollageService {
         );
       }
 
-      // Convert ui.Image to bytes & encode high-quality JPG for optimal gallery scrolling & compatibility
+      // Convert ui.Image to bytes & save directly as high-clarity PNG
       final ByteData? pngBytes = await collageImage.toByteData(format: ui.ImageByteFormat.png);
       if (pngBytes == null) return null;
 
       final Uint8List rawPng = pngBytes.buffer.asUint8List();
-      final img.Image? decodedCanvas = img.decodePng(rawPng);
-      final Uint8List finalJpgBytes = decodedCanvas != null
-          ? Uint8List.fromList(img.encodeJpg(decodedCanvas, quality: 92))
-          : rawPng;
 
-      // 3. Save Collage File to Disk (.jpg format for scrollable tall photos)
-      final Directory targetDir = await WatermarkService.getHaidilaoCameraDirectory();
+      // 3. Save Collage File to Disk (.png format)
+      final Directory targetDir = await WatermarkService.getHdlCameraDirectory();
       final DateTime now = DateTime.now();
-      final String fileName = 'HDL_KOLASE_${DateFormat('yyyyMMdd_HHmm').format(now)}_${now.millisecond}.jpg';
+      final String fileName = 'HDL_KOLASE_${DateFormat('yyyyMMdd_HHmm').format(now)}_${now.millisecond}.png';
       final String targetPath = p.join(targetDir.path, fileName);
 
       final File savedFile = File(targetPath);
-      await savedFile.writeAsBytes(finalJpgBytes);
+      await savedFile.writeAsBytes(rawPng);
 
       // Save to device public gallery via Gal package
       try {
@@ -236,7 +252,7 @@ class CollageService {
         if (!hasAccess) {
           await Gal.requestAccess();
         }
-        await Gal.putImage(savedFile.path, album: 'Haidilao Camera');
+        await Gal.putImage(savedFile.path, album: 'HDL-CAM');
       } catch (galError) {
         debugPrint('Gal save notification collage: $galError');
       }
@@ -256,6 +272,7 @@ class CollageService {
     required double titleFontSize,
     required double subtitleFontSize,
     required double descriptionFontSize,
+    bool showTitle = true,
     bool showSubtitle = true,
     bool showDescription = true,
     required double width,
@@ -263,7 +280,7 @@ class CollageService {
     double calcH = 40.0;
     const double textMaxWidth = 630.0; // Left side text width leaving ~400px for panda
 
-    if (title.isNotEmpty) {
+    if (showTitle && title.isNotEmpty) {
       final titlePainter = TextPainter(
         text: TextSpan(
           text: title.toUpperCase(),
@@ -322,12 +339,15 @@ class CollageService {
     required PhotoSizeMode photoSizeMode,
     Map<String, PhotoCropData>? photoCrops,
     Map<int, String>? rowNotes,
+    NoteMode noteMode = NoteMode.perRow,
+    Map<String, String>? photoNotes,
     required String titleText,
     required String subtitleText,
     required String descriptionText,
     required double titleFontSize,
     required double subtitleFontSize,
     required double descriptionFontSize,
+    bool showTitle = true,
     bool showSubtitle = true,
     bool showDescription = true,
     required bool showHeader,
@@ -349,6 +369,7 @@ class CollageService {
             titleFontSize: titleFontSize,
             subtitleFontSize: subtitleFontSize,
             descriptionFontSize: descriptionFontSize,
+            showTitle: showTitle,
             showSubtitle: showSubtitle,
             showDescription: showDescription,
             width: canvasW,
@@ -390,7 +411,9 @@ class CollageService {
 
       itemHeights.add(calcH);
 
-      final String? note = rowNotes?[i];
+      final String? note = noteMode == NoteMode.perPhoto
+          ? (photoNotes?[photos[i].path] ?? rowNotes?[i])
+          : rowNotes?[i];
       if (note != null && note.trim().isNotEmpty) {
         totalPhotosH += calcH + spacing;
         final double noteW = canvasW - (padding * 2);
@@ -421,6 +444,7 @@ class CollageService {
         titleFontSize: titleFontSize,
         subtitleFontSize: subtitleFontSize,
         descriptionFontSize: descriptionFontSize,
+        showTitle: showTitle,
         showSubtitle: showSubtitle,
         showDescription: showDescription,
         photoCount: images.length,
@@ -452,7 +476,9 @@ class CollageService {
         );
       }
 
-      final String? note = rowNotes?[i];
+      final String? note = noteMode == NoteMode.perPhoto
+          ? (photoNotes?[photos[i].path] ?? rowNotes?[i])
+          : rowNotes?[i];
       if (note != null && note.trim().isNotEmpty) {
         currentY += itemH + spacing;
         final double noteW = canvasW - (padding * 2);
@@ -487,12 +513,15 @@ class CollageService {
     required PhotoSizeMode photoSizeMode,
     Map<String, PhotoCropData>? photoCrops,
     Map<int, String>? rowNotes,
+    NoteMode noteMode = NoteMode.perRow,
+    Map<String, String>? photoNotes,
     required String titleText,
     required String subtitleText,
     required String descriptionText,
     required double titleFontSize,
     required double subtitleFontSize,
     required double descriptionFontSize,
+    bool showTitle = true,
     bool showSubtitle = true,
     bool showDescription = true,
     required bool showHeader,
@@ -514,6 +543,7 @@ class CollageService {
             titleFontSize: titleFontSize,
             subtitleFontSize: subtitleFontSize,
             descriptionFontSize: descriptionFontSize,
+            showTitle: showTitle,
             showSubtitle: showSubtitle,
             showDescription: showDescription,
             width: canvasW,
@@ -605,6 +635,7 @@ class CollageService {
         titleFontSize: titleFontSize,
         subtitleFontSize: subtitleFontSize,
         descriptionFontSize: descriptionFontSize,
+        showTitle: showTitle,
         showSubtitle: showSubtitle,
         showDescription: showDescription,
         photoCount: images.length,
@@ -729,7 +760,7 @@ class CollageService {
     return boxH;
   }
 
-  /// Draws Header Banner (Left-aligned text + Right side Haidilao Photographer Panda Mascot)
+  /// Draws Header Banner (Left-aligned text + Right side HDL Photographer Panda Mascot)
   static double _drawHeaderBanner({
     required Canvas canvas,
     required double width,
@@ -740,6 +771,7 @@ class CollageService {
     required double titleFontSize,
     required double subtitleFontSize,
     required double descriptionFontSize,
+    bool showTitle = true,
     bool showSubtitle = true,
     bool showDescription = true,
     required int photoCount,
@@ -772,7 +804,7 @@ class CollageService {
     const double textMaxWidth = 630.0; // Left side text max width leaving room for larger mascot
 
     // 1. Judul Utama (Title UPPERCASE - Left Aligned)
-    if (title.isNotEmpty) {
+    if (showTitle && title.isNotEmpty) {
       final TextPainter titlePainter = TextPainter(
         text: TextSpan(
           text: title.toUpperCase(),
@@ -879,7 +911,7 @@ class CollageService {
     datePainter.paint(canvas, Offset(40, effectiveDateY));
     photoPainter.paint(canvas, Offset(40, effectivePhotoY));
 
-    // 5. Draw Right Side Haidilao Photographer Panda Mascot (Transparent Background)
+    // 5. Draw Right Side HDL Photographer Panda Mascot (Transparent Background)
     if (pandaImage != null) {
       const double pandaW = 380.0;
       const double pandaH = 410.0;
@@ -895,7 +927,7 @@ class CollageService {
     return height;
   }
 
-  /// Draws Haidilao Branding Footer Banner (Theme mode dynamic colors)
+  /// Draws HDL Branding Footer Banner (Theme mode dynamic colors)
   static void _drawFooterBanner(Canvas canvas, double width, double startY, double height, bool isDarkMode) {
     final Color footerBg = isDarkMode ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEF);
     final Color textColor = isDarkMode ? Colors.white60 : const Color(0xFF555555);
@@ -911,7 +943,7 @@ class CollageService {
 
     final TextPainter footerText = TextPainter(
       text: TextSpan(
-        text: 'HAIDILAO HOTPOT OFFICIAL CAMERA DOCUMENTATION SYSTEM',
+        text: 'HDL-CAM OFFICIAL CAMERA DOCUMENTATION SYSTEM',
         style: TextStyle(
           fontFamily: GoogleFonts.outfit().fontFamily,
           fontSize: 20.0,

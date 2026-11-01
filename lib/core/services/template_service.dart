@@ -5,10 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:haidilao_cam/core/models/template_data.dart';
+import 'package:hdl_cam/core/models/template_data.dart';
 import 'package:image/image.dart' as img;
 import 'package:intl/intl.dart';
-import 'package:haidilao_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/brand_asset_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -313,21 +314,20 @@ class TemplateService {
 
   static Future<ui.Image?> _loadPandaMascot() async {
     try {
-      final ByteData pandaData = await rootBundle.load('assets/images/haidilao_panda.png');
-      final Uint8List pandaBytes = pandaData.buffer.asUint8List();
+      final String pandaPath = BrandAssetService.activeTemplateLogo;
+      Uint8List pandaBytes;
+      final File pandaFile = File(pandaPath);
+      if (pandaFile.existsSync()) {
+        pandaBytes = await pandaFile.readAsBytes();
+      } else {
+        final ByteData pandaData = await rootBundle.load(pandaPath);
+        pandaBytes = pandaData.buffer.asUint8List();
+      }
       final ui.Codec pandaCodec = await ui.instantiateImageCodec(pandaBytes);
       final ui.FrameInfo pandaFrame = await pandaCodec.getNextFrame();
       return pandaFrame.image;
     } catch (e) {
-      try {
-        final File pandaFile = File('assets/images/haidilao_panda.png');
-        if (pandaFile.existsSync()) {
-          final Uint8List pandaBytes = await pandaFile.readAsBytes();
-          final ui.Codec pandaCodec = await ui.instantiateImageCodec(pandaBytes);
-          final ui.FrameInfo pandaFrame = await pandaCodec.getNextFrame();
-          return pandaFrame.image;
-        }
-      } catch (_) {}
+      debugPrint('Error loading template mascot: $e');
     }
     return null;
   }
@@ -352,7 +352,7 @@ class TemplateService {
     final RRect roundCard = RRect.fromRectAndRadius(cardRect, const Radius.circular(24));
     canvas.drawRRect(roundCard, cardBgPaint);
 
-    // Card Border (Haidilao Gold Accent)
+    // Card Border (HDL Gold Accent)
     final Paint borderPaint = Paint()
       ..color = const Color(0xFFFFD700).withOpacity(0.6)
       ..style = PaintingStyle.stroke
@@ -382,7 +382,7 @@ class TemplateService {
     // Store Name / Outlet
     final TextPainter storePainter = TextPainter(
       text: TextSpan(
-        text: data.storeName.isNotEmpty ? data.storeName : 'Haidilao Night Shift',
+        text: data.storeName.isNotEmpty ? data.storeName : 'Store Night Shift',
         style: TextStyle(
           fontFamily: GoogleFonts.outfit().fontFamily,
           fontSize: 24.0,
@@ -594,7 +594,7 @@ class TemplateService {
 
     final TextPainter footerTitle = TextPainter(
       text: TextSpan(
-        text: 'HAIDILAO GENERAL CLEANING REPORT TEMPLATE',
+        text: 'STORE CLEANING REPORT TEMPLATE',
         style: TextStyle(
           fontFamily: GoogleFonts.outfit().fontFamily,
           fontSize: 20.0,
@@ -610,7 +610,7 @@ class TemplateService {
 
     final TextPainter footerSub = TextPainter(
       text: TextSpan(
-        text: 'Dokumentasi Kebersihan & Sanitasi Resmi Haidilao Hotpot',
+        text: 'Dokumentasi Kebersihan & Sanitasi Restoran',
         style: TextStyle(
           fontFamily: GoogleFonts.inter().fontFamily,
           fontSize: 16.0,
@@ -644,7 +644,7 @@ class TemplateService {
     final double cardWidth = width - (margin * 2);
     final Rect cardRect = Rect.fromLTWH(margin, startY, cardWidth, height);
 
-    // Card Background (Haidilao Red Gradient)
+    // Card Background (HDL Red Gradient)
     final Paint cardBgPaint = Paint()
       ..shader = const LinearGradient(
         colors: [Color(0xFFC8102E), Color(0xFF8B0000)],
@@ -988,7 +988,7 @@ class TemplateService {
 
     final TextPainter footerTitle = TextPainter(
       text: TextSpan(
-        text: 'HAIDILAO SHIFT CHECKLIST & REPORT SYSTEM',
+        text: 'SHIFT CHECKLIST & AUDIT SYSTEM',
         style: TextStyle(
           fontFamily: GoogleFonts.outfit().fontFamily,
           fontSize: 20.0,

@@ -41,11 +41,11 @@ jobs:
           mkdir -p build/ios/iphoneos/Payload
           cp -r build/ios/iphoneos/Runner.app build/ios/iphoneos/Payload/
           cd build/ios/iphoneos
-          zip -r HaidilaoCam.ipa Payload
+          zip -r HdlCam.ipa Payload
           cd ../../..
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HaidilaoCam-iOS-IPA
-          path: build/ios/iphoneos/HaidilaoCam.ipa
+          name: HdlCam-iOS-IPA
+          path: build/ios/iphoneos/HdlCam.ipa

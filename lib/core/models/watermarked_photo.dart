@@ -9,6 +9,8 @@ class WatermarkedPhoto {
   final double? longitude;
   final String branchName;
   final int fileSize;
+  final bool isProcessing;
+  final String? previewPath;
 
   WatermarkedPhoto({
     required this.id,
@@ -19,15 +21,25 @@ class WatermarkedPhoto {
     this.longitude,
     required this.branchName,
     required this.fileSize,
+    this.isProcessing = false,
+    this.previewPath,
   });
 
   File get file => File(path);
 
-  bool get exists => file.existsSync();
+  bool get exists {
+    if (isProcessing && previewPath != null) {
+      return File(previewPath!).existsSync();
+    }
+    return file.existsSync();
+  }
 
   bool get isVideo => path.toLowerCase().endsWith('.mp4');
 
   String get thumbnailPath {
+    if (previewPath != null && File(previewPath!).existsSync()) {
+      return previewPath!;
+    }
     if (!isVideo) return path;
     final dotIndex = path.lastIndexOf('.');
     if (dotIndex != -1) {
@@ -40,6 +52,9 @@ class WatermarkedPhoto {
   }
 
   bool get hasThumbnail {
+    if (isProcessing && previewPath != null) {
+      return File(previewPath!).existsSync();
+    }
     if (!isVideo) return exists;
     final tPath = thumbnailPath;
     return tPath != path && File(tPath).existsSync();

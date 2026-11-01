@@ -1,3 +1,4 @@
+import 'package:native_device_orientation/native_device_orientation.dart';
 import 'dart:async';
 import 'dart:ui' as ui;
 import 'dart:io';
@@ -6,19 +7,22 @@ import 'package:flutter/material.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-import 'package:gal/gal.dart';
-import 'package:haidilao_cam/core/services/location_service.dart';
-import 'package:haidilao_cam/core/services/photo_storage_service.dart';
-import 'package:haidilao_cam/core/services/theme_service.dart';
-import 'package:haidilao_cam/core/services/video_watermark_service.dart';
-import 'package:haidilao_cam/core/services/watermark_service.dart';
-import 'package:haidilao_cam/core/theme/app_theme.dart';
-import 'package:haidilao_cam/screens/collage_screen.dart';
-import 'package:haidilao_cam/screens/gallery_screen.dart';
-import 'package:haidilao_cam/screens/comparison_template_screen.dart';
-import 'package:haidilao_cam/core/models/watermarked_photo.dart';
-import 'package:haidilao_cam/core/services/app_settings_service.dart';
-import 'package:haidilao_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/location_service.dart';
+import 'package:hdl_cam/core/services/photo_storage_service.dart';
+import 'package:hdl_cam/core/services/theme_service.dart';
+import 'package:hdl_cam/core/services/video_watermark_service.dart';
+import 'package:hdl_cam/core/services/watermark_service.dart';
+import 'package:hdl_cam/core/theme/app_theme.dart';
+import 'package:hdl_cam/screens/collage_screen.dart';
+import 'package:hdl_cam/screens/gallery_screen.dart';
+import 'package:hdl_cam/screens/comparison_template_screen.dart';
+import 'package:hdl_cam/core/models/watermarked_photo.dart';
+import 'package:hdl_cam/core/services/app_settings_service.dart';
+import 'package:hdl_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/brand_asset_service.dart';
+import 'package:hdl_cam/core/services/watermark_queue_service.dart';
+import 'package:hdl_cam/screens/store_activation_screen.dart';
+import 'package:hdl_cam/core/services/app_route_observer.dart';
 
 class CameraScreen extends StatefulWidget {
   final bool isPickerMode;
@@ -29,12 +33,25 @@ class CameraScreen extends StatefulWidget {
   State<CameraScreen> createState() => _CameraScreenState();
 }
 
-class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver {
+class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver, RouteAware {
   CameraController? _controller;
   List<CameraDescription> _cameras = [];
   int _selectedCameraIndex = 0;
+  CameraDescription? _primaryBackCamera;
+  CameraDescription? _ultraWideBackCamera;
+  CameraDescription? _frontCamera;
+  bool _hasSeparateUltraWideLens = false;
+  bool _isSwitchingLens = false;
+  bool _isSwitchCoolingDown = false;
   bool _isCameraInitialized = false;
   bool _isCapturing = false;
+  bool _isCoveredByRoute = false;
+  bool _isInitializingCamera = false;
+  bool _pendingReinit = false;
+  bool _isRecovering = false;
+  bool _zoomProbed = false;
+  Timer? _backgroundCameraDisposeTimer;
+  Future<void>? _lifecycleDisposingFuture;
   // Fly-to-Gallery capture animation state
   File? _flyingPhotoFile;
   bool _showShutterFlash = false;
@@ -44,6 +61,66 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   // Watermark toggle state (Default: ON, Logo Standar per user request)
   bool _isWatermarkVisible = AppSettingsService.watermarkVisible;
   String _selectedLogoPath = AppSettingsService.watermarkLogo;
+
+  // Hardware sensor orientation using native_device_orientation package
+  StreamSubscription<NativeDeviceOrientation>? _orientationSubscription;
+  NativeDeviceOrientation _nativeOrientation = NativeDeviceOrientation.portraitUp;
+  int _deviceDegrees = 0;
+
+  double get _logoTurns {
+    switch (_nativeOrientation) {
+      case NativeDeviceOrientation.landscapeLeft:
+        return 0.25; // 90° clockwise when phone is tilted to the left
+      case NativeDeviceOrientation.landscapeRight:
+        return -0.25; // -90° counter-clockwise when phone is tilted to the right
+      case NativeDeviceOrientation.portraitDown:
+        return 0.5;
+      case NativeDeviceOrientation.portraitUp:
+      case NativeDeviceOrientation.unknown:
+      default:
+        return 0.0;
+    }
+  }
+
+  void _updateOrientation(NativeDeviceOrientation orient) {
+    if (orient == NativeDeviceOrientation.unknown) return;
+    if (_nativeOrientation != orient) {
+      setState(() {
+        _nativeOrientation = orient;
+        switch (orient) {
+          case NativeDeviceOrientation.landscapeLeft:
+            _deviceDegrees = 270;
+            break;
+          case NativeDeviceOrientation.landscapeRight:
+            _deviceDegrees = 90;
+            break;
+          case NativeDeviceOrientation.portraitDown:
+            _deviceDegrees = 180;
+            break;
+          case NativeDeviceOrientation.portraitUp:
+          default:
+            _deviceDegrees = 0;
+            break;
+        }
+      });
+      debugPrint('NativeDeviceOrientation changed to $orient (deg: $_deviceDegrees, turns: $_logoTurns)');
+    }
+  }
+
+
+  // Active per-logo adjustments
+  double get _currentLogoScale => AppSettingsService.getLogoScaleFor(_selectedLogoPath);
+  double get _currentLogoOffsetX => AppSettingsService.getLogoOffsetXFor(_selectedLogoPath);
+  double get _currentLogoOffsetY => AppSettingsService.getLogoOffsetYFor(_selectedLogoPath);
+
+  // Active Time & Location adjustments
+  double get _currentTimeScale => AppSettingsService.timeScale;
+  double get _currentTimeOffsetX => AppSettingsService.timeOffsetX;
+  double get _currentTimeOffsetY => AppSettingsService.timeOffsetY;
+
+  double get _currentLocationScale => AppSettingsService.locationScale;
+  double get _currentLocationOffsetX => AppSettingsService.locationOffsetX;
+  double get _currentLocationOffsetY => AppSettingsService.locationOffsetY;
 
   // Video Recording & Torch Senter state
   bool _isRecordingVideo = false;
@@ -61,51 +138,297 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   // Flash mode, Mode selection & Aspect ratio state
   FlashMode _flashMode = FlashMode.off;
   String _selectedMode = 'camera.mode_watermark_on'.tr();
-  String _aspectRatioMode = '3:5';
-  double _aspectRatioValue = 3 / 5;
+  String _aspectRatioMode = '4:3';
+  double _aspectRatioValue = 3 / 4;
 
   // Tap-to-Focus & Zoom level state
   Offset? _focusPoint;
   bool _showFocusCircle = false;
   Timer? _focusTimer;
   double _currentZoom = 1.0;
-  double _minZoom = 1.0;
+  double _minZoom = 0.6;
   double _maxZoom = 4.0;
-
-  final FixedExtentScrollController _zoomScrollController = FixedExtentScrollController(initialItem: 0);
-  final List<double> _zoomLevels = List.generate(31, (i) => double.parse((1.0 + i * 0.1).toStringAsFixed(1)));
+  double _baseZoom = 1.0;
+  bool _showPinchZoomBadge = false;
+  Timer? _pinchZoomBadgeTimer;
+  bool _isSettingZoom = false;
+  double? _pendingZoom;
+  FixedExtentScrollController _verticalZoomController = FixedExtentScrollController(initialItem: 0);
+  List<double> _wheelZooms = [];
   double _viewfinderWidth = 390.0;
+  double _viewfinderHeight = 520.0;
 
-  void _toggleAspectRatio() {
-    setState(() {
-      if (_aspectRatioMode == '3:5') {
-        _aspectRatioMode = '4:3';
-        _aspectRatioValue = 3 / 4;
-      } else if (_aspectRatioMode == '4:3') {
-        _aspectRatioMode = '1:1';
-        _aspectRatioValue = 1.0;
-      } else {
-        _aspectRatioMode = '3:5';
-        _aspectRatioValue = 3 / 5;
+  // Exposure / Brightness state
+  double _minExposure = -2.0;
+  double _maxExposure = 2.0;
+  double _currentExposure = 0.0;
+  bool _showBrightnessSlider = false;
+
+  // Camera Visual Effect & Beauty Filters (Default: 'clear' for bright and crystal-clear look)
+  String _activeFilter = 'clear'; // original, beauty, warm, vivid, cinematic, clear
+  bool _showFilterSelector = false;
+
+  // Auto-hide timer for brightness & filter popup (5 seconds)
+  Timer? _popupAutoCloseTimer;
+
+  void _startPopupAutoCloseTimer() {
+    _popupAutoCloseTimer?.cancel();
+    _popupAutoCloseTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) {
+        setState(() {
+          _showBrightnessSlider = false;
+          _showFilterSelector = false;
+        });
       }
     });
   }
 
-  Future<void> _setZoom(double zoom) async {
-    if (_controller == null || !_controller!.value.isInitialized) return;
-    final newZoom = zoom.clamp(_minZoom, _maxZoom);
-    try {
-      await _controller!.setZoomLevel(newZoom);
-      setState(() {
-        _currentZoom = newZoom;
-      });
-    } catch (e) {
-      debugPrint('Error setting zoom: $e');
+  final List<Map<String, dynamic>> _filterPresets = const [
+    {'id': 'original', 'key': 'camera.filter_original', 'icon': Icons.auto_awesome_motion_rounded},
+    {'id': 'beauty', 'key': 'camera.filter_beauty', 'icon': Icons.face_retouching_natural_rounded},
+    {'id': 'warm', 'key': 'camera.filter_warm', 'icon': Icons.wb_sunny_rounded},
+    {'id': 'vivid', 'key': 'camera.filter_vivid', 'icon': Icons.auto_fix_high_rounded},
+    {'id': 'cinematic', 'key': 'camera.filter_cinematic', 'icon': Icons.movie_filter_rounded},
+    {'id': 'clear', 'key': 'camera.filter_clear', 'icon': Icons.diamond_rounded},
+  ];
+
+  List<double>? _getColorMatrixList(String filterId) {
+    switch (filterId) {
+      case 'beauty':
+        // Soft glowing brightness & gentle warm skin-tone boost
+        return <double>[
+          1.06, 0.02, 0.00, 0.0, 10.0,
+          0.00, 1.04, 0.02, 0.0, 8.0,
+          0.00, 0.00, 1.02, 0.0, 6.0,
+          0.00, 0.00, 0.00, 1.0, 0.0,
+        ];
+      case 'warm':
+        // Cozy dining warm tones for food & restaurant atmosphere
+        return <double>[
+          1.12, 0.00, 0.00, 0.0, 8.0,
+          0.00, 1.04, 0.00, 0.0, 4.0,
+          0.00, 0.00, 0.94, 0.0, -4.0,
+          0.00, 0.00, 0.00, 1.0, 0.0,
+        ];
+      case 'vivid':
+        // Ultra crisp high dynamic range color & deep contrast
+        return <double>[
+          1.20, -0.05, -0.05, 0.0, 0.0,
+          -0.05, 1.20, -0.05, 0.0, 0.0,
+          -0.05, -0.05, 1.20, 0.0, 0.0,
+          0.00, 0.00, 0.00, 1.0, 0.0,
+        ];
+      case 'cinematic':
+        // Rich film contrast with subtle cool shadows
+        return <double>[
+          1.10, -0.02, -0.02, 0.0, -5.0,
+          -0.02, 1.06, -0.02, 0.0, -2.0,
+          -0.02, -0.02, 1.15, 0.0, 8.0,
+          0.00, 0.00, 0.00, 1.0, 0.0,
+        ];
+      case 'clear':
+        // Crystal clean daylight brightness booster
+        return <double>[
+          1.08, 0.00, 0.00, 0.0, 14.0,
+          0.00, 1.08, 0.00, 0.0, 14.0,
+          0.00, 0.00, 1.08, 0.0, 14.0,
+          0.00, 0.00, 0.00, 1.0, 0.0,
+        ];
+      default:
+        return null;
     }
   }
 
-  Future<void> _onTapToFocus(TapDownDetails details, BoxConstraints constraints) async {
+  ColorFilter? _getColorFilter(String filterId) {
+    final matrix = _getColorMatrixList(filterId);
+    return matrix != null ? ColorFilter.matrix(matrix) : null;
+  }
+
+  Future<void> _setBrightness(double value) async {
+    _startPopupAutoCloseTimer();
     if (_controller == null || !_controller!.value.isInitialized) return;
+    try {
+      final clamped = value.clamp(_minExposure, _maxExposure);
+      await _controller!.setExposureOffset(clamped);
+      setState(() {
+        _currentExposure = clamped;
+      });
+    } catch (e) {
+      debugPrint('Error setting exposure offset: $e');
+    }
+  }
+
+  void _toggleAspectRatio() {
+    setState(() {
+      if (_aspectRatioMode == '4:3') {
+        _aspectRatioMode = '4:5';
+        _aspectRatioValue = 4 / 5;
+      } else if (_aspectRatioMode == '4:5') {
+        _aspectRatioMode = '1:1';
+        _aspectRatioValue = 1.0;
+      } else if (_aspectRatioMode == '1:1') {
+        _aspectRatioMode = '3:5';
+        _aspectRatioValue = 3 / 5;
+      } else {
+        _aspectRatioMode = '4:3';
+        _aspectRatioValue = 3 / 4;
+      }
+    });
+    AppSettingsService.setCameraAspectRatio(_aspectRatioMode);
+  }
+
+  Future<void> _setZoom(double zoom) async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    final double targetZoom = zoom.clamp(_minZoom, _maxZoom);
+
+    setState(() {
+      _currentZoom = targetZoom;
+    });
+
+    // Handle physical ultra-wide camera switching if the hardware doesn't combine them into a single logical camera
+    if (_hasSeparateUltraWideLens && _ultraWideBackCamera != null && _primaryBackCamera != null && !_isRecordingVideo) {
+      if (targetZoom <= 0.65 && _controller!.description != _ultraWideBackCamera) {
+        if (!_isSwitchingLens) {
+          _isSwitchingLens = true;
+          try {
+            await _onNewCameraSelected(_ultraWideBackCamera!, initialZoom: targetZoom);
+          } finally {
+            _isSwitchingLens = false;
+          }
+        }
+        return;
+      } else if (targetZoom >= 0.95 && _controller!.description == _ultraWideBackCamera) {
+        if (!_isSwitchingLens) {
+          _isSwitchingLens = true;
+          try {
+            await _onNewCameraSelected(_primaryBackCamera!, initialZoom: targetZoom);
+          } finally {
+            _isSwitchingLens = false;
+          }
+        }
+        return;
+      }
+    }
+
+    if (_isSettingZoom) {
+      _pendingZoom = targetZoom;
+      return;
+    }
+
+    _isSettingZoom = true;
+    try {
+      await _controller!.setZoomLevel(targetZoom);
+      if (mounted) {
+        setState(() {
+          _currentZoom = targetZoom;
+        });
+      }
+    } catch (e) {
+      debugPrint('Error setting zoom: $e');
+      if (targetZoom < 1.0) {
+        if (mounted) {
+          setState(() {
+            _minZoom = 1.0;
+            _currentZoom = 1.0;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'camera.zoom_limit_notice'.trSafe(),
+                style: GoogleFonts.outfit(fontSize: 12, color: Colors.white),
+              ),
+              backgroundColor: Colors.black87,
+              behavior: SnackBarBehavior.floating,
+              duration: const Duration(seconds: 3),
+            ),
+          );
+        }
+      }
+    } finally {
+      _isSettingZoom = false;
+      if (_pendingZoom != null) {
+        final double next = _pendingZoom!;
+        _pendingZoom = null;
+        _setZoom(next);
+      }
+    }
+  }
+
+  void _handleScaleStart(ScaleStartDetails details) {
+    _baseZoom = _currentZoom;
+    if (details.pointerCount >= 2 && _showFocusCircle) {
+      setState(() => _showFocusCircle = false);
+    }
+  }
+
+  void _handleScaleUpdate(ScaleUpdateDetails details) {
+    if (details.pointerCount >= 2) {
+      final double targetZoom = (_baseZoom * details.scale).clamp(_minZoom, _maxZoom);
+      if ((targetZoom - _currentZoom).abs() > 0.01) {
+        _setZoom(targetZoom);
+        setState(() {
+          _showPinchZoomBadge = true;
+        });
+        _pinchZoomBadgeTimer?.cancel();
+        _pinchZoomBadgeTimer = Timer(const Duration(milliseconds: 1400), () {
+          if (mounted) setState(() => _showPinchZoomBadge = false);
+        });
+      }
+    }
+  }
+
+  void _syncVerticalWheel() {
+    if (!_verticalZoomController.hasClients || _wheelZooms.isEmpty) return;
+    final int targetIndex = _wheelZooms.indexWhere((val) => (val - _currentZoom).abs() < 0.06);
+    if (targetIndex >= 0 && targetIndex < _wheelZooms.length) {
+      if (_verticalZoomController.selectedItem != targetIndex) {
+        _verticalZoomController.animateToItem(
+          targetIndex,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+  }
+
+  void _updateWheelZooms() {
+    final List<double> levels = [];
+    final double start = _minZoom;
+    final double end = _maxZoom > 5.0 ? 5.0 : _maxZoom;
+
+    double val = start;
+    while (val <= end + 0.05) {
+      final double rounded = double.parse(val.toStringAsFixed(1));
+      if (!levels.contains(rounded)) {
+        levels.add(rounded);
+      }
+      val += 0.1;
+    }
+
+    if (!levels.contains(1.0)) {
+      levels.add(1.0);
+      levels.sort();
+    }
+
+    _wheelZooms = levels;
+
+    final int idx1x = _wheelZooms.indexWhere((val) => (val - _currentZoom).abs() < 0.06);
+    if (idx1x >= 0) {
+      if (_verticalZoomController.hasClients) {
+        _verticalZoomController.jumpToItem(idx1x);
+      } else {
+        _verticalZoomController = FixedExtentScrollController(initialItem: idx1x);
+      }
+    }
+  }
+
+  void _handleScaleEnd(ScaleEndDetails details) {
+    _syncVerticalWheel();
+  }
+
+  Future<void> _onTapToFocus(TapUpDetails details, BoxConstraints constraints) async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    if (_showPinchZoomBadge) return;
 
     final Offset localPosition = details.localPosition;
     final double dx = (localPosition.dx / constraints.maxWidth).clamp(0.0, 1.0);
@@ -135,9 +458,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
   }
 
-  // Location state
-  LocationInfo? _currentLocation;
-  bool _isLoadingLocation = true;
+  // Location state: immediately initialized from instant in-memory cache so it never spins or waits!
+  LocationInfo _currentLocation = LocationService.getCachedLocation();
 
   // Live Clock state
   late Timer _clockTimer;
@@ -146,14 +468,93 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   // Storage & Gallery thumbnail state
   int _photoCount = 0;
   File? _lastPhotoFile;
+  StreamSubscription? _taskCompletedSub;
 
   @override
   void initState() {
     super.initState();
+    final savedAspect = AppSettingsService.cameraAspectRatio;
+    if (savedAspect == '4:3') {
+      _aspectRatioMode = '4:3';
+      _aspectRatioValue = 3 / 4;
+    } else if (savedAspect == '1:1') {
+      _aspectRatioMode = '1:1';
+      _aspectRatioValue = 1.0;
+    } else if (savedAspect == '4:5') {
+      _aspectRatioMode = '4:5';
+      _aspectRatioValue = 4 / 5;
+    } else if (savedAspect == '3:5') {
+      _aspectRatioMode = '3:5';
+      _aspectRatioValue = 3 / 5;
+    } else {
+      _aspectRatioMode = '4:3';
+      _aspectRatioValue = 3 / 4;
+    }
     WidgetsBinding.instance.addObserver(this);
+
+    // Ensure appropriate logo is applied based on active mode
+    if (BrandAssetService.isActivated) {
+      final activeServerLogo = BrandAssetService.activeWatermarkLogo;
+      if (activeServerLogo.isNotEmpty) {
+        if (_selectedLogoPath.isEmpty ||
+            _selectedLogoPath.contains('default_logo.png')) {
+          _selectedLogoPath = activeServerLogo;
+          AppSettingsService.setWatermarkLogo(activeServerLogo);
+        }
+      }
+    } else {
+      // In GENERAL mode: only 2 logos permitted (Logo HDL 2 & Panda 2). Default is Logo HDL 2.
+      final bool isAllowedGeneral = _selectedLogoPath == BrandAssetService.activeHiLogo ||
+          _selectedLogoPath == 'assets/images/default_logo1.png' ||
+          _selectedLogoPath == 'assets/images/hdl_logo_2.png' ||
+          _selectedLogoPath.contains('hi_logo') ||
+          _selectedLogoPath == BrandAssetService.activeTemplateLogo ||
+          _selectedLogoPath == 'assets/images/mascot_2.png' ||
+          _selectedLogoPath == 'assets/images/hdl_panda_2.png' ||
+          _selectedLogoPath.contains('panda2') ||
+          _selectedLogoPath.contains('mascot_2');
+      if (!isAllowedGeneral) {
+        _selectedLogoPath = BrandAssetService.activeHiLogo;
+        AppSettingsService.setWatermarkLogo(_selectedLogoPath);
+      }
+    }
+    // Initialize hardware sensor orientation listener via native_device_orientation
+    try {
+      NativeDeviceOrientationCommunicator()
+          .orientation(useSensor: true)
+          .then((orient) {
+        if (mounted) {
+          _updateOrientation(orient);
+        }
+      }).catchError((e) {
+        debugPrint('Initial native orientation error: $e');
+      });
+
+      _orientationSubscription = NativeDeviceOrientationCommunicator()
+          .onOrientationChanged(useSensor: true)
+          .listen((orient) {
+        if (mounted) {
+          _updateOrientation(orient);
+        }
+      });
+    } catch (e) {
+      debugPrint('Orientation stream init error: $e');
+    }
+
     _initializeCamera();
-    _fetchLocation();
     _loadLatestPhotoInfo();
+
+    // Listen to background watermark completions to update photo counts & thumbnail
+    _taskCompletedSub = WatermarkQueueService.onTaskCompleted.stream.listen((_) {
+      if (mounted) {
+        _loadLatestPhotoInfo();
+      }
+    });
+
+    // Auto-fetch fresh GPS in background seamlessly without blocking address display
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _fetchLocation(silent: true);
+    });
 
     // Start live clock update every 1 second
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
@@ -166,48 +567,202 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final modalRoute = ModalRoute.of(context);
+    if (modalRoute is PageRoute) {
+      appRouteObserver.subscribe(this, modalRoute);
+    }
+  }
+
+  @override
   void reassemble() {
     super.reassemble();
-    if (_controller == null || !_controller!.value.isInitialized) {
+    if (!_isCoveredByRoute && (_controller == null || !_controller!.value.isInitialized)) {
       _initializeCamera();
     }
   }
 
   @override
   void dispose() {
+    appRouteObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
+
+    _backgroundCameraDisposeTimer?.cancel();
+    _orientationSubscription?.cancel();
     _clockTimer.cancel();
     _videoTimer?.cancel();
-    _zoomScrollController.dispose();
+    _popupAutoCloseTimer?.cancel();
+    _taskCompletedSub?.cancel();
+    _pinchZoomBadgeTimer?.cancel();
+    _verticalZoomController.dispose();
     _isCameraInitialized = false;
     final oldController = _controller;
     _controller = null;
-    oldController?.dispose();
+    if (oldController != null) {
+      try {
+        oldController.removeListener(_onCameraControllerChanged);
+        oldController.dispose();
+      } catch (_) {}
+    }
     super.dispose();
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
-      if (mounted) {
-        setState(() => _isCameraInitialized = false);
-      } else {
-        _isCameraInitialized = false;
+  void didPushNext() {
+    super.didPushNext();
+    _isCoveredByRoute = true;
+    _stopCameraForNavigation();
+  }
+
+  @override
+  void didPopNext() {
+    super.didPopNext();
+    _isCoveredByRoute = false;
+    NativeDeviceOrientationCommunicator().resume();
+    _loadLatestPhotoInfo();
+    if (BrandAssetService.isActivated) {
+      final activeServerLogo = BrandAssetService.activeWatermarkLogo;
+      if (activeServerLogo.isNotEmpty) {
+        if (_selectedLogoPath.isEmpty ||
+            _selectedLogoPath.contains('default_logo.png')) {
+          setState(() {
+            _selectedLogoPath = activeServerLogo;
+          });
+          AppSettingsService.setWatermarkLogo(activeServerLogo);
+        }
       }
-      final oldController = _controller;
-      _controller = null;
-      oldController?.dispose();
-    } else if (state == AppLifecycleState.resumed) {
-      if (_controller == null || !_controller!.value.isInitialized) {
-        _initializeCamera();
+    } else {
+      final bool isAllowedGeneral = _selectedLogoPath == BrandAssetService.activeHiLogo ||
+          _selectedLogoPath == 'assets/images/default_logo1.png' ||
+          _selectedLogoPath == 'assets/images/hdl_logo_2.png' ||
+          _selectedLogoPath.contains('hi_logo') ||
+          _selectedLogoPath == BrandAssetService.activeTemplateLogo ||
+          _selectedLogoPath == 'assets/images/mascot_2.png' ||
+          _selectedLogoPath == 'assets/images/hdl_panda_2.png' ||
+          _selectedLogoPath.contains('panda2') ||
+          _selectedLogoPath.contains('mascot_2');
+      if (!isAllowedGeneral) {
+        setState(() {
+          _selectedLogoPath = BrandAssetService.activeHiLogo;
+        });
+        AppSettingsService.setWatermarkLogo(_selectedLogoPath);
+      }
+    }
+    _initializeCamera();
+  }
+
+  Future<void> _stopCameraForNavigation() async {
+    NativeDeviceOrientationCommunicator().pause();
+    final oldController = _controller;
+    _controller = null;
+    if (mounted) {
+      setState(() => _isCameraInitialized = false);
+    } else {
+      _isCameraInitialized = false;
+    }
+    if (oldController != null) {
+      try {
+        oldController.removeListener(_onCameraControllerChanged);
+        await oldController.dispose();
+      } catch (e) {
+        debugPrint('Error disposing camera for route push: $e');
       }
     }
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      NativeDeviceOrientationCommunicator().pause();
+      if (_isRecordingVideo) {
+        _toggleVideoRecording();
+      }
+      // If app is kept in background for > 45 seconds, cleanly release the hardware camera
+      _backgroundCameraDisposeTimer?.cancel();
+      _backgroundCameraDisposeTimer = Timer(const Duration(seconds: 45), () {
+        if (!mounted || _isCoveredByRoute) return;
+        _lifecycleDisposingFuture = _stopCameraForLifecycle();
+      });
+    } else if (state == AppLifecycleState.resumed) {
+      _backgroundCameraDisposeTimer?.cancel();
+      NativeDeviceOrientationCommunicator().resume();
+      if (!_isCoveredByRoute) {
+        _handleAppResumed();
+      }
+    }
+  }
+
+  Future<void> _handleAppResumed() async {
+    // Await any pending background disposal before attempting to resume or re-initialize
+    if (_lifecycleDisposingFuture != null) {
+      try {
+        await _lifecycleDisposingFuture;
+      } catch (_) {}
+      _lifecycleDisposingFuture = null;
+    }
+
+    // Always cleanly re-initialize camera when coming back from background
+    // to guarantee pictureImageReader and preview session are 100% active on Android Camera2
+    await _initializeCamera();
+  }
+
+  Future<void> _stopCameraForLifecycle() async {
+    final oldController = _controller;
+    _controller = null;
+    if (mounted) {
+      setState(() => _isCameraInitialized = false);
+    } else {
+      _isCameraInitialized = false;
+    }
+    if (oldController != null) {
+      try {
+        oldController.removeListener(_onCameraControllerChanged);
+        await oldController.dispose();
+      } catch (e) {
+        debugPrint('Error disposing camera for lifecycle pause: $e');
+      }
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+  }
+
+  void _onCameraControllerChanged() {
+    if (!mounted) return;
+    if (_controller?.value.hasError == true) {
+      final err = _controller?.value.errorDescription;
+      debugPrint('CameraController native error detected: $err');
+      try {
+        _controller?.removeListener(_onCameraControllerChanged);
+      } catch (_) {}
+      _safeRecoverCamera();
+    }
+  }
+
   Future<void> _initializeCamera() async {
+    if (_isCoveredByRoute) return;
+    if (_isInitializingCamera) {
+      _pendingReinit = true;
+      return;
+    }
+    _isInitializingCamera = true;
     try {
-      _cameras = await availableCameras();
+      if (_lifecycleDisposingFuture != null) {
+        try {
+          await _lifecycleDisposingFuture;
+        } catch (_) {}
+        _lifecycleDisposingFuture = null;
+      }
+      if (_cameras.isEmpty) {
+        _cameras = await availableCameras();
+      }
       if (_cameras.isNotEmpty) {
+        final backCameras = _cameras.where((c) => c.lensDirection == CameraLensDirection.back).toList();
+        final frontCameras = _cameras.where((c) => c.lensDirection == CameraLensDirection.front).toList();
+
+        _primaryBackCamera = backCameras.isNotEmpty ? backCameras[0] : null;
+        _ultraWideBackCamera = backCameras.length > 1 ? backCameras[1] : null;
+        _frontCamera = frontCameras.isNotEmpty ? frontCameras[0] : null;
+
         if (_selectedCameraIndex >= _cameras.length) {
           _selectedCameraIndex = 0;
         }
@@ -218,42 +773,242 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     } catch (e) {
       debugPrint('Error initializing camera: $e');
       if (mounted) setState(() => _isCameraInitialized = false);
+    } finally {
+      _isInitializingCamera = false;
+      if (_pendingReinit && mounted && !_isCoveredByRoute) {
+        _pendingReinit = false;
+        _initializeCamera();
+      }
     }
   }
 
-  Future<void> _onNewCameraSelected(CameraDescription cameraDescription) async {
-    if (_controller != null) {
-      final oldController = _controller;
+  Future<void> _safeRecoverCamera() async {
+    if (_isRecovering || !mounted || _isCoveredByRoute) return;
+    _isRecovering = true;
+    try {
+      debugPrint('Triggering safe camera recovery after HAL congestion...');
+      try {
+        _controller?.removeListener(_onCameraControllerChanged);
+        await _controller?.dispose();
+      } catch (_) {}
       _controller = null;
-      await oldController?.dispose();
+      if (mounted) setState(() => _isCameraInitialized = false);
+
+      // Give Android cameraserver daemon 400ms to completely release hardware pipeline
+      await Future.delayed(const Duration(milliseconds: 400));
+      if (!mounted || _isCoveredByRoute) return;
+
+      _cameras = await availableCameras();
+      if (_cameras.isEmpty) return;
+
+      if (_selectedCameraIndex >= _cameras.length) {
+        _selectedCameraIndex = 0;
+      }
+      final target = _cameras[_selectedCameraIndex];
+
+      CameraController? recovered;
+      for (final preset in [ResolutionPreset.medium, ResolutionPreset.high]) {
+        try {
+          final candidate = CameraController(
+            target,
+            preset,
+            enableAudio: false,
+          );
+          await candidate.initialize();
+          recovered = candidate;
+          break;
+        } catch (e) {
+          debugPrint('Recovery preset $preset failed: $e');
+        }
+      }
+
+      if (recovered != null && mounted) {
+        _controller = recovered;
+        _controller!.addListener(_onCameraControllerChanged);
+        setState(() => _isCameraInitialized = true);
+      } else {
+        _selectedCameraIndex = 0;
+        final fallback = CameraController(_cameras[0], ResolutionPreset.medium, enableAudio: false);
+        await fallback.initialize();
+        if (mounted) {
+          _controller = fallback;
+          _controller!.addListener(_onCameraControllerChanged);
+          setState(() => _isCameraInitialized = true);
+        } else {
+          await fallback.dispose();
+        }
+      }
+    } catch (e) {
+      debugPrint('All recovery attempts exhausted: $e');
+    } finally {
+      _isRecovering = false;
+      _isSwitchingLens = false;
+    }
+  }
+
+  Future<void> _onNewCameraSelected(CameraDescription cameraDescription, {double? initialZoom}) async {
+    final oldController = _controller;
+    _controller = null;
+    if (mounted) {
+      setState(() => _isCameraInitialized = false);
+    }
+    if (oldController != null) {
+      try {
+        oldController.removeListener(_onCameraControllerChanged);
+        await oldController.dispose();
+      } catch (_) {}
+      // Vital grace period for Android Camera2 HAL to finish tearing down SurfaceTexture and capture session
+      await Future.delayed(const Duration(milliseconds: 200));
     }
 
-    final CameraController cameraController = CameraController(
-      cameraDescription,
-      ResolutionPreset.high,
-      enableAudio: true,
-    );
+    final bool isBackLens = cameraDescription.lensDirection == CameraLensDirection.back;
+
+    CameraController? cameraController;
+    // Prefer ResolutionPreset.high (1080p) first for lightning fast allocation and 100% Android compatibility
+    final presets = [ResolutionPreset.high, ResolutionPreset.medium, ResolutionPreset.veryHigh];
+
+    bool initialized = false;
+    for (final preset in presets) {
+      for (int attempt = 0; attempt < 2; attempt++) {
+        CameraController? candidate;
+        try {
+          candidate = CameraController(
+            cameraDescription,
+            preset,
+            enableAudio: _selectedMode == 'VIDEO',
+          );
+          await candidate.initialize();
+          cameraController = candidate;
+          initialized = true;
+          break;
+        } catch (presetErr) {
+          debugPrint('Preset $preset attempt $attempt failed on ${cameraDescription.lensDirection}: $presetErr');
+          if (candidate != null) {
+            try {
+              await candidate.dispose();
+            } catch (_) {}
+          }
+          if (attempt < 1) {
+            await Future.delayed(Duration(milliseconds: 150 * (attempt + 1)));
+          }
+        }
+      }
+      if (initialized) break;
+    }
+
+    if (!initialized || cameraController == null) {
+      debugPrint('Failed to initialize any camera preset on ${cameraDescription.lensDirection}, triggering safe auto-recovery...');
+      if (mounted) setState(() => _isCameraInitialized = false);
+      Future.delayed(const Duration(milliseconds: 300), () {
+        if (mounted) _safeRecoverCamera();
+      });
+      return;
+    }
 
     try {
-      await cameraController.initialize();
       try {
-        await cameraController.setFlashMode(_flashMode);
+        if (isBackLens) {
+          await cameraController.setFlashMode(_flashMode);
+        } else {
+          await cameraController.setFlashMode(FlashMode.off);
+        }
+      } catch (_) {}
+
+      try {
+        double minZ = 1.0;
+        double maxZ = 4.0;
+        try {
+          minZ = await cameraController.getMinZoomLevel();
+        } catch (_) {}
+        try {
+          maxZ = await cameraController.getMaxZoomLevel();
+        } catch (_) {}
+
+        if (!_zoomProbed) {
+          if (isBackLens) {
+            if (minZ < 0.95) {
+              minZ = double.parse(minZ.toStringAsFixed(1));
+            } else {
+              for (final candidate in [0.5, 0.6, 0.7, 0.8]) {
+                try {
+                  await cameraController.setZoomLevel(candidate);
+                  minZ = candidate;
+                  await cameraController.setZoomLevel(1.0);
+                  break;
+                } catch (_) {}
+              }
+            }
+          } else {
+            minZ = 1.0;
+          }
+
+          if (isBackLens && _ultraWideBackCamera != null && minZ >= 0.95) {
+            _hasSeparateUltraWideLens = true;
+            _minZoom = 0.6;
+          } else if (minZ <= 0.65) {
+            _hasSeparateUltraWideLens = false;
+            _minZoom = minZ;
+          } else {
+            _hasSeparateUltraWideLens = false;
+            _minZoom = 1.0;
+          }
+
+          _maxZoom = maxZ > 10.0 ? 10.0 : maxZ;
+          _zoomProbed = true;
+        }
+
+        final bool isUltraWideLens = isBackLens && _ultraWideBackCamera != null && cameraDescription == _ultraWideBackCamera;
+        if (!isBackLens) {
+          _currentZoom = 1.0;
+        } else if (initialZoom != null) {
+          _currentZoom = initialZoom.clamp(_minZoom, _maxZoom);
+        } else if (isUltraWideLens) {
+          _currentZoom = 0.6;
+        } else if (_currentZoom < _minZoom || _currentZoom > _maxZoom) {
+          _currentZoom = 1.0.clamp(_minZoom, _maxZoom);
+        }
+
+        _updateWheelZooms();
+
+        try {
+          if (!isUltraWideLens) {
+            await cameraController.setZoomLevel(_currentZoom);
+          }
+        } catch (_) {}
+      } catch (e) {
+        debugPrint('Error setting up zoom: $e');
+      }
+
+      try {
+        _minExposure = await cameraController.getMinExposureOffset();
+        _maxExposure = await cameraController.getMaxExposureOffset();
+        final double defaultExposure = (0.3).clamp(_minExposure, _maxExposure);
+        _currentExposure = defaultExposure;
+        await cameraController.setExposureOffset(defaultExposure);
+      } catch (_) {}
+
+      try {
+        await cameraController.setFocusMode(FocusMode.auto);
       } catch (_) {}
       try {
-        _minZoom = await cameraController.getMinZoomLevel();
-        _maxZoom = await cameraController.getMaxZoomLevel();
-        _currentZoom = _minZoom;
+        await cameraController.setExposureMode(ExposureMode.auto);
       } catch (_) {}
-      if (mounted) {
+
+      cameraController.addListener(_onCameraControllerChanged);
+
+      if (mounted && !_isCoveredByRoute) {
         setState(() {
           _controller = cameraController;
           _isCameraInitialized = true;
         });
       } else {
-        await cameraController.dispose();
+        try {
+          cameraController.removeListener(_onCameraControllerChanged);
+          await cameraController.dispose();
+        } catch (_) {}
       }
     } catch (e) {
-      debugPrint('Camera error: $e');
+      debugPrint('Camera configuration error: $e');
       try {
         await cameraController.dispose();
       } catch (_) {}
@@ -263,14 +1018,16 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _fetchLocation() async {
-    setState(() => _isLoadingLocation = true);
-    final location = await LocationService.getCurrentLocation();
-    if (mounted) {
-      setState(() {
-        _currentLocation = location;
-        _isLoadingLocation = false;
-      });
+  Future<void> _fetchLocation({bool silent = false}) async {
+    try {
+      final location = await LocationService.getCurrentLocation();
+      if (mounted) {
+        setState(() {
+          _currentLocation = location;
+        });
+      }
+    } catch (e) {
+      debugPrint('Error fetching location: $e');
     }
   }
 
@@ -324,6 +1081,881 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   
+  
+  void _showLogoSettingsModal() {
+    final String activeLogoPath = _selectedLogoPath;
+    final String activeKey = AppSettingsService.getLogoKey(activeLogoPath);
+    final String logoDisplayName = activeKey == 'standard'
+        ? 'camera.logo_standard'.trSafe()
+        : (activeKey == 'hi'
+            ? 'camera.logo_hi'.trSafe()
+            : (activeKey == 'panda1'
+                ? 'camera.logo_panda'.trSafe()
+                : 'camera.logo_panda2'.trSafe()));
+
+    double tempScale = AppSettingsService.getLogoScaleFor(activeLogoPath);
+    double tempOffsetX = AppSettingsService.getLogoOffsetXFor(activeLogoPath);
+    double tempOffsetY = AppSettingsService.getLogoOffsetYFor(activeLogoPath);
+
+    final Color surfaceColor = AppTheme.getSurfaceColor(context);
+    final Color textPri = AppTheme.getTextPrimary(context);
+    final Color textSec = AppTheme.getTextSecondary(context);
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: surfaceColor,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: 20,
+                  right: 20,
+                  top: 16,
+                  bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.grey.withOpacity(0.3),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: AppTheme.primaryRed.withOpacity(0.12),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(Icons.tune_rounded, color: AppTheme.primaryRed, size: 20),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'camera.adjust_logo_title'.trSafe(),
+                                  style: GoogleFonts.outfit(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                    color: textPri,
+                                  ),
+                                ),
+                                Text(
+                                  logoDisplayName,
+                                  style: GoogleFonts.inter(
+                                    fontSize: 12,
+                                    color: AppTheme.primaryRed,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded),
+                            color: textSec,
+                            onPressed: () => Navigator.pop(ctx),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 18),
+
+                      // Control 1: Ukuran Logo (Scale 50% - 200%)
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.withOpacity(0.06),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.grey.withOpacity(0.15)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.photo_size_select_large_rounded, size: 20, color: AppTheme.primaryRed),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'camera.settings_size'.trSafe(),
+                                      style: GoogleFonts.outfit(color: textPri, fontWeight: FontWeight.w600, fontSize: 14),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.primaryRed.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '${(tempScale * 100).toInt()}%',
+                                    style: GoogleFonts.outfit(color: AppTheme.primaryRed, fontWeight: FontWeight.bold, fontSize: 13),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.remove_circle_outline_rounded, size: 22),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempScale - 0.05).clamp(0.5, 2.0);
+                                    setModalState(() => tempScale = newVal);
+                                    AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: newVal, offsetX: tempOffsetX, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                                Expanded(
+                                  child: SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      activeTrackColor: AppTheme.primaryRed,
+                                      inactiveTrackColor: Colors.grey.withOpacity(0.3),
+                                      thumbColor: AppTheme.primaryRed,
+                                      overlayColor: AppTheme.primaryRed.withOpacity(0.2),
+                                    ),
+                                    child: Slider(
+                                      value: tempScale,
+                                      min: 0.5,
+                                      max: 2.0,
+                                      divisions: 30,
+                                      onChanged: (val) {
+                                        setModalState(() => tempScale = val);
+                                        AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: val, offsetX: tempOffsetX, offsetY: tempOffsetY);
+                                        setState(() {});
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.add_circle_outline_rounded, size: 22),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempScale + 0.05).clamp(0.5, 2.0);
+                                    setModalState(() => tempScale = newVal);
+                                    AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: newVal, offsetX: tempOffsetX, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Control 2: Geser Kiri / Kanan (Horizontal -50px to +50px)
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.withOpacity(0.06),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.grey.withOpacity(0.15)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.swap_horiz_rounded, size: 20, color: AppTheme.primaryRed),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'camera.settings_horizontal'.trSafe(),
+                                      style: GoogleFonts.outfit(color: textPri, fontWeight: FontWeight.w600, fontSize: 14),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.primaryRed.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '${tempOffsetX > 0 ? '+' : ''}${tempOffsetX.toInt()} px',
+                                    style: GoogleFonts.outfit(color: AppTheme.primaryRed, fontWeight: FontWeight.bold, fontSize: 13),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_left_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetX - 2).clamp(-60.0, 60.0);
+                                    setModalState(() => tempOffsetX = newVal);
+                                    AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: tempScale, offsetX: newVal, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                                Expanded(
+                                  child: SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      activeTrackColor: AppTheme.primaryRed,
+                                      inactiveTrackColor: Colors.grey.withOpacity(0.3),
+                                      thumbColor: AppTheme.primaryRed,
+                                      overlayColor: AppTheme.primaryRed.withOpacity(0.2),
+                                    ),
+                                    child: Slider(
+                                      value: tempOffsetX,
+                                      min: -60.0,
+                                      max: 60.0,
+                                      divisions: 60,
+                                      onChanged: (val) {
+                                        setModalState(() => tempOffsetX = val);
+                                        AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: tempScale, offsetX: val, offsetY: tempOffsetY);
+                                        setState(() {});
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_right_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetX + 2).clamp(-60.0, 60.0);
+                                    setModalState(() => tempOffsetX = newVal);
+                                    AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: tempScale, offsetX: newVal, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Control 3: Geser Atas / Bawah (Vertical -50px to +50px)
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.withOpacity(0.06),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.grey.withOpacity(0.15)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.swap_vert_rounded, size: 20, color: AppTheme.primaryRed),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'camera.settings_vertical'.trSafe(),
+                                      style: GoogleFonts.outfit(color: textPri, fontWeight: FontWeight.w600, fontSize: 14),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.primaryRed.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '${tempOffsetY > 0 ? '+' : ''}${tempOffsetY.toInt()} px',
+                                    style: GoogleFonts.outfit(color: AppTheme.primaryRed, fontWeight: FontWeight.bold, fontSize: 13),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_drop_up_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetY - 2).clamp(-80.0, 80.0);
+                                    setModalState(() => tempOffsetY = newVal);
+                                    AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: tempScale, offsetX: tempOffsetX, offsetY: newVal);
+                                    setState(() {});
+                                  },
+                                ),
+                                Expanded(
+                                  child: SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      activeTrackColor: AppTheme.primaryRed,
+                                      inactiveTrackColor: Colors.grey.withOpacity(0.3),
+                                      thumbColor: AppTheme.primaryRed,
+                                      overlayColor: AppTheme.primaryRed.withOpacity(0.2),
+                                    ),
+                                    child: Slider(
+                                      value: tempOffsetY,
+                                      min: -80.0,
+                                      max: 80.0,
+                                      divisions: 80,
+                                      onChanged: (val) {
+                                        setModalState(() => tempOffsetY = val);
+                                        AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: tempScale, offsetX: tempOffsetX, offsetY: val);
+                                        setState(() {});
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_drop_down_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetY + 2).clamp(-80.0, 80.0);
+                                    setModalState(() => tempOffsetY = newVal);
+                                    AppSettingsService.saveLogoSettingsFor(activeLogoPath, scale: tempScale, offsetX: tempOffsetX, offsetY: newVal);
+                                    setState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+
+                      // Actions: Reset & Selesai
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 1,
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(vertical: 14),
+                                side: BorderSide(color: Colors.grey.withOpacity(0.3)),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                              ),
+                              icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                              label: Text('camera.reset'.trSafe(), style: GoogleFonts.outfit(fontWeight: FontWeight.w600)),
+                              onPressed: () {
+                                final defScale = AppSettingsService.getDefaultScaleFor(activeLogoPath);
+                                final defOffX = AppSettingsService.getDefaultOffsetXFor(activeLogoPath);
+                                final defOffY = AppSettingsService.getDefaultOffsetYFor(activeLogoPath);
+                                setModalState(() {
+                                  tempScale = defScale;
+                                  tempOffsetX = defOffX;
+                                  tempOffsetY = defOffY;
+                                });
+                                AppSettingsService.saveLogoSettingsFor(
+                                  activeLogoPath,
+                                  scale: defScale,
+                                  offsetX: defOffX,
+                                  offsetY: defOffY,
+                                );
+                                setState(() {});
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            flex: 2,
+                            child: Container(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(14),
+                                gradient: const LinearGradient(
+                                  colors: [Color(0xFFE52D27), Color(0xFFB31217)],
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: AppTheme.primaryRed.withOpacity(0.35),
+                                    blurRadius: 10,
+                                    offset: const Offset(0, 4),
+                                  ),
+                                ],
+                              ),
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.transparent,
+                                  shadowColor: Colors.transparent,
+                                  padding: const EdgeInsets.symmetric(vertical: 14),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                ),
+                                icon: const Icon(Icons.check_circle_rounded, color: Colors.white, size: 20),
+                                label: Text(
+                                  'camera.done_save'.trSafe(),
+                                  style: GoogleFonts.outfit(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                                ),
+                                onPressed: () {
+                                  AppSettingsService.saveLogoSettingsFor(
+                                    activeLogoPath,
+                                    scale: tempScale,
+                                    offsetX: tempOffsetX,
+                                    offsetY: tempOffsetY,
+                                  );
+                                  Navigator.pop(ctx);
+                                },
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showTimeSettingsModal() => _showTimeAndLocationSettingsModal();
+  void _showLocationSettingsModal() => _showTimeAndLocationSettingsModal();
+
+  void _showTimeAndLocationSettingsModal() {
+    double tempScale = _currentTimeScale;
+    double tempOffsetX = _currentTimeOffsetX;
+    double tempOffsetY = _currentTimeOffsetY;
+
+    final Color surfaceColor = AppTheme.getSurfaceColor(context);
+    final Color textPrim = AppTheme.getTextPrimary(context);
+    final Color textSec = AppTheme.getTextSecondary(context);
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: surfaceColor,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: 20,
+                  right: 20,
+                  top: 16,
+                  bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.grey.withOpacity(0.3),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: AppTheme.primaryRed.withOpacity(0.12),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(Icons.access_time_rounded, color: AppTheme.primaryRed, size: 20),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'camera.adjust_time_location_title'.trSafe(),
+                              style: GoogleFonts.outfit(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                                color: textPrim,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded),
+                            color: textSec,
+                            onPressed: () => Navigator.pop(ctx),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 18),
+
+                      // Control 1: Ukuran (Scale 50% - 200%)
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.withOpacity(0.06),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.grey.withOpacity(0.15)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.format_size_rounded, size: 20, color: AppTheme.primaryRed),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'camera.settings_size'.trSafe(),
+                                      style: GoogleFonts.outfit(color: textPrim, fontWeight: FontWeight.w600, fontSize: 14),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.primaryRed.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '${(tempScale * 100).toInt()}%',
+                                    style: GoogleFonts.outfit(color: AppTheme.primaryRed, fontWeight: FontWeight.bold, fontSize: 13),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.remove_circle_outline_rounded, size: 22),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempScale - 0.05).clamp(0.5, 2.0);
+                                    setModalState(() => tempScale = newVal);
+                                    AppSettingsService.saveTimeAndLocationSettings(scale: newVal, offsetX: tempOffsetX, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                                Expanded(
+                                  child: SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      activeTrackColor: AppTheme.primaryRed,
+                                      inactiveTrackColor: Colors.grey.withOpacity(0.3),
+                                      thumbColor: AppTheme.primaryRed,
+                                      overlayColor: AppTheme.primaryRed.withOpacity(0.2),
+                                    ),
+                                    child: Slider(
+                                      value: tempScale,
+                                      min: 0.5,
+                                      max: 2.0,
+                                      divisions: 30,
+                                      onChanged: (val) {
+                                        setModalState(() => tempScale = val);
+                                        AppSettingsService.saveTimeAndLocationSettings(scale: val, offsetX: tempOffsetX, offsetY: tempOffsetY);
+                                        setState(() {});
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.add_circle_outline_rounded, size: 22),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempScale + 0.05).clamp(0.5, 2.0);
+                                    setModalState(() => tempScale = newVal);
+                                    AppSettingsService.saveTimeAndLocationSettings(scale: newVal, offsetX: tempOffsetX, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Control 2: Geser Kiri / Kanan (Horizontal -50px to +50px)
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.withOpacity(0.06),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.grey.withOpacity(0.15)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.swap_horiz_rounded, size: 20, color: AppTheme.primaryRed),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'camera.settings_horizontal'.trSafe(),
+                                      style: GoogleFonts.outfit(color: textPrim, fontWeight: FontWeight.w600, fontSize: 14),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.primaryRed.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '${tempOffsetX > 0 ? '+' : ''}${tempOffsetX.toInt()} px',
+                                    style: GoogleFonts.outfit(color: AppTheme.primaryRed, fontWeight: FontWeight.bold, fontSize: 13),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_left_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetX - 2).clamp(-60.0, 60.0);
+                                    setModalState(() => tempOffsetX = newVal);
+                                    AppSettingsService.saveTimeAndLocationSettings(scale: tempScale, offsetX: newVal, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                                Expanded(
+                                  child: SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      activeTrackColor: AppTheme.primaryRed,
+                                      inactiveTrackColor: Colors.grey.withOpacity(0.3),
+                                      thumbColor: AppTheme.primaryRed,
+                                      overlayColor: AppTheme.primaryRed.withOpacity(0.2),
+                                    ),
+                                    child: Slider(
+                                      value: tempOffsetX,
+                                      min: -60.0,
+                                      max: 60.0,
+                                      divisions: 60,
+                                      onChanged: (val) {
+                                        setModalState(() => tempOffsetX = val);
+                                        AppSettingsService.saveTimeAndLocationSettings(scale: tempScale, offsetX: val, offsetY: tempOffsetY);
+                                        setState(() {});
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_right_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetX + 2).clamp(-60.0, 60.0);
+                                    setModalState(() => tempOffsetX = newVal);
+                                    AppSettingsService.saveTimeAndLocationSettings(scale: tempScale, offsetX: newVal, offsetY: tempOffsetY);
+                                    setState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Control 3: Geser Atas / Bawah (Vertical -50px to +50px)
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.withOpacity(0.06),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.grey.withOpacity(0.15)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.swap_vert_rounded, size: 20, color: AppTheme.primaryRed),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'camera.settings_vertical'.trSafe(),
+                                      style: GoogleFonts.outfit(color: textPrim, fontWeight: FontWeight.w600, fontSize: 14),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.primaryRed.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '${tempOffsetY > 0 ? '+' : ''}${tempOffsetY.toInt()} px',
+                                    style: GoogleFonts.outfit(color: AppTheme.primaryRed, fontWeight: FontWeight.bold, fontSize: 13),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_drop_up_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetY - 2).clamp(-80.0, 80.0);
+                                    setModalState(() => tempOffsetY = newVal);
+                                    AppSettingsService.saveTimeAndLocationSettings(scale: tempScale, offsetX: tempOffsetX, offsetY: newVal);
+                                    setState(() {});
+                                  },
+                                ),
+                                Expanded(
+                                  child: SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      activeTrackColor: AppTheme.primaryRed,
+                                      inactiveTrackColor: Colors.grey.withOpacity(0.3),
+                                      thumbColor: AppTheme.primaryRed,
+                                      overlayColor: AppTheme.primaryRed.withOpacity(0.2),
+                                    ),
+                                    child: Slider(
+                                      value: tempOffsetY,
+                                      min: -80.0,
+                                      max: 80.0,
+                                      divisions: 80,
+                                      onChanged: (val) {
+                                        setModalState(() => tempOffsetY = val);
+                                        AppSettingsService.saveTimeAndLocationSettings(scale: tempScale, offsetX: tempOffsetX, offsetY: val);
+                                        setState(() {});
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.arrow_drop_down_rounded, size: 28),
+                                  color: textSec,
+                                  onPressed: () {
+                                    final newVal = (tempOffsetY + 2).clamp(-80.0, 80.0);
+                                    setModalState(() => tempOffsetY = newVal);
+                                    AppSettingsService.saveTimeAndLocationSettings(scale: tempScale, offsetX: tempOffsetX, offsetY: newVal);
+                                    setState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+
+                      // Actions: Reset & Selesai
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 1,
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(vertical: 14),
+                                side: BorderSide(color: Colors.grey.withOpacity(0.3)),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                              ),
+                              icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                              label: Text('camera.reset'.trSafe(), style: GoogleFonts.outfit(fontWeight: FontWeight.w600)),
+                              onPressed: () {
+                                setModalState(() {
+                                  tempScale = AppSettingsService.defaultTimeScale;
+                                  tempOffsetX = AppSettingsService.defaultTimeOffsetX;
+                                  tempOffsetY = AppSettingsService.defaultTimeOffsetY;
+                                });
+                                AppSettingsService.saveTimeAndLocationSettings(
+                                  scale: AppSettingsService.defaultTimeScale,
+                                  offsetX: AppSettingsService.defaultTimeOffsetX,
+                                  offsetY: AppSettingsService.defaultTimeOffsetY,
+                                );
+                                setState(() {});
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            flex: 2,
+                            child: Container(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(14),
+                                gradient: const LinearGradient(
+                                  colors: [Color(0xFFE52D27), Color(0xFFB31217)],
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: AppTheme.primaryRed.withOpacity(0.35),
+                                    blurRadius: 10,
+                                    offset: const Offset(0, 4),
+                                  ),
+                                ],
+                              ),
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.transparent,
+                                  shadowColor: Colors.transparent,
+                                  padding: const EdgeInsets.symmetric(vertical: 14),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                ),
+                                icon: const Icon(Icons.check_circle_rounded, color: Colors.white, size: 20),
+                                label: Text(
+                                  'camera.done_save'.trSafe(),
+                                  style: GoogleFonts.outfit(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                                ),
+                                onPressed: () {
+                                  AppSettingsService.saveTimeAndLocationSettings(
+                                    scale: tempScale,
+                                    offsetX: tempOffsetX,
+                                    offsetY: tempOffsetY,
+                                  );
+                                  Navigator.pop(ctx);
+                                },
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+
   void _toggleWatermark() {
     showModalBottomSheet(
       context: context,
@@ -349,78 +1981,245 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                 },
               ),
               if (_isWatermarkVisible) ...[
+                ListTile(
+                  leading: Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: AppTheme.primaryRed.withOpacity(0.12),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(Icons.tune_rounded, color: AppTheme.primaryRed, size: 22),
+                  ),
+                  title: Text('camera.adjust_logo_menu_title'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context), fontWeight: FontWeight.w600)),
+                  subtitle: Text('camera.adjust_logo_menu_desc'.trSafe(), style: GoogleFonts.inter(color: AppTheme.getTextSecondary(context), fontSize: 11)),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _showLogoSettingsModal();
+                  },
+                ),
                 const Divider(),
-                ListTile(
-                  leading: Image.asset('assets/images/haidilao_logo.png', width: 40),
-                  title: Text('camera.logo_standard'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
-                  trailing: _selectedLogoPath == 'assets/images/haidilao_logo.png' ? const Icon(Icons.check_circle, color: AppTheme.primaryRed) : null,
-                  onTap: () {
-                    setState(() => _selectedLogoPath = 'assets/images/haidilao_logo.png');
-                    AppSettingsService.setWatermarkLogo('assets/images/haidilao_logo.png');
-                    Navigator.pop(ctx);
-                  },
+                if (!BrandAssetService.isActivated) ...[
+                  // Mode GENERAL: hanya ada 2 pilihan logo (Logo HDL 2 dan Panda 2)
+                  ListTile(
+                    leading: Image(image: BrandAssetService.getImageProvider(BrandAssetService.activeHiLogo), width: 40),
+                    title: Text('camera.logo_hi'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
+                    trailing: (_selectedLogoPath == BrandAssetService.activeHiLogo ||
+                            _selectedLogoPath == 'assets/images/default_logo1.png' ||
+                            _selectedLogoPath == 'assets/images/hdl_logo_2.png' ||
+                            _selectedLogoPath.contains('hi_logo'))
+                        ? const Icon(Icons.check_circle, color: AppTheme.primaryRed)
+                        : null,
+                    onTap: () {
+                      final path = BrandAssetService.activeHiLogo;
+                      setState(() => _selectedLogoPath = path);
+                      AppSettingsService.setWatermarkLogo(path);
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                  ListTile(
+                    leading: Image(image: BrandAssetService.getImageProvider(BrandAssetService.activeTemplateLogo), width: 40),
+                    title: Text('camera.logo_panda2'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
+                    trailing: (_selectedLogoPath == BrandAssetService.activeTemplateLogo ||
+                            _selectedLogoPath == 'assets/images/mascot_2.png' ||
+                            _selectedLogoPath == 'assets/images/hdl_panda_2.png' ||
+                            _selectedLogoPath.contains('panda2') ||
+                            _selectedLogoPath.contains('mascot_2'))
+                        ? const Icon(Icons.check_circle, color: AppTheme.primaryRed)
+                        : null,
+                    onTap: () {
+                      final path = BrandAssetService.activeTemplateLogo;
+                      setState(() => _selectedLogoPath = path);
+                      AppSettingsService.setWatermarkLogo(path);
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                ] else ...[
+                  // Mode HDL-STORE: pilihan lengkap
+                  ListTile(
+                    leading: Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: Colors.grey.withOpacity(0.15),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Icon(Icons.block_rounded, color: Colors.grey, size: 24),
+                    ),
+                    title: Text('camera.logo_none'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
+                    trailing: _selectedLogoPath.isEmpty ? const Icon(Icons.check_circle, color: AppTheme.primaryRed) : null,
+                    onTap: () {
+                      setState(() => _selectedLogoPath = '');
+                      AppSettingsService.setWatermarkLogo('');
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                  ListTile(
+                    leading: Image(image: BrandAssetService.getImageProvider(BrandAssetService.activeWatermarkLogo), width: 40),
+                    title: Text('camera.logo_standard'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
+                    trailing: (_selectedLogoPath == BrandAssetService.activeWatermarkLogo ||
+                            _selectedLogoPath == 'assets/images/hdl_logo_1.png' ||
+                            _selectedLogoPath.contains('hdl_logo_1'))
+                        ? const Icon(Icons.check_circle, color: AppTheme.primaryRed)
+                        : null,
+                    onTap: () {
+                      final path = BrandAssetService.activeWatermarkLogo;
+                      setState(() => _selectedLogoPath = path);
+                      AppSettingsService.setWatermarkLogo(path);
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                  ListTile(
+                    leading: Image(image: BrandAssetService.getImageProvider(BrandAssetService.activeHiLogo), width: 40),
+                    title: Text('camera.logo_hi'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
+                    trailing: (_selectedLogoPath == BrandAssetService.activeHiLogo ||
+                            _selectedLogoPath == 'assets/images/default_logo1.png' ||
+                            _selectedLogoPath == 'assets/images/hdl_logo_2.png' ||
+                            _selectedLogoPath.contains('hi_logo'))
+                        ? const Icon(Icons.check_circle, color: AppTheme.primaryRed)
+                        : null,
+                    onTap: () {
+                      final path = BrandAssetService.activeHiLogo;
+                      setState(() => _selectedLogoPath = path);
+                      AppSettingsService.setWatermarkLogo(path);
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                  ListTile(
+                    leading: Image(image: BrandAssetService.getImageProvider(BrandAssetService.activeCollageLogo), width: 40),
+                    title: Text('camera.logo_panda'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
+                    trailing: (_selectedLogoPath == BrandAssetService.activeCollageLogo ||
+                            _selectedLogoPath == 'assets/images/mascot_1.png' ||
+                            _selectedLogoPath == 'assets/images/hdl_panda_1.png' ||
+                            _selectedLogoPath.contains('panda1') ||
+                            _selectedLogoPath.contains('mascot_1'))
+                        ? const Icon(Icons.check_circle, color: AppTheme.primaryRed)
+                        : null,
+                    onTap: () {
+                      final path = BrandAssetService.activeCollageLogo;
+                      setState(() => _selectedLogoPath = path);
+                      AppSettingsService.setWatermarkLogo(path);
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                  ListTile(
+                    leading: Image(image: BrandAssetService.getImageProvider(BrandAssetService.activeTemplateLogo), width: 40),
+                    title: Text('camera.logo_panda2'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
+                    trailing: (_selectedLogoPath == BrandAssetService.activeTemplateLogo ||
+                            _selectedLogoPath == 'assets/images/mascot_2.png' ||
+                            _selectedLogoPath == 'assets/images/hdl_panda_2.png' ||
+                            _selectedLogoPath.contains('panda2') ||
+                            _selectedLogoPath.contains('mascot_2'))
+                        ? const Icon(Icons.check_circle, color: AppTheme.primaryRed)
+                        : null,
+                    onTap: () {
+                      final path = BrandAssetService.activeTemplateLogo;
+                      setState(() => _selectedLogoPath = path);
+                      AppSettingsService.setWatermarkLogo(path);
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                ],
+              ],
+              const Divider(),
+              ListTile(
+                leading: Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: AppTheme.primaryRed.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Icon(Icons.tune_rounded, color: AppTheme.primaryRed, size: 22),
                 ),
-                ListTile(
-                  leading: Image.asset('assets/images/hi_logo.png', width: 40),
-                  title: Text('camera.logo_hi'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
-                  trailing: _selectedLogoPath == 'assets/images/hi_logo.png' ? const Icon(Icons.check_circle, color: AppTheme.primaryRed) : null,
-                  onTap: () {
-                    setState(() => _selectedLogoPath = 'assets/images/hi_logo.png');
-                    AppSettingsService.setWatermarkLogo('assets/images/hi_logo.png');
-                    Navigator.pop(ctx);
-                  },
+                title: Text(
+                  BrandAssetService.isActivated ? 'camera.mode_store_active'.trSafe() : 'camera.mode_general_neutral'.trSafe(),
+                  style: GoogleFonts.outfit(
+                    color: AppTheme.getTextPrimary(context),
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-                ListTile(
-                  leading: Image.asset('assets/images/haidilao_panda.png', width: 40),
-                  title: Text('camera.logo_panda'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
-                  trailing: _selectedLogoPath == 'assets/images/haidilao_panda.png' ? const Icon(Icons.check_circle, color: AppTheme.primaryRed) : null,
-                  onTap: () {
-                    setState(() => _selectedLogoPath = 'assets/images/haidilao_panda.png');
-                    AppSettingsService.setWatermarkLogo('assets/images/haidilao_panda.png');
-                    Navigator.pop(ctx);
-                  },
+                subtitle: Text(
+                  BrandAssetService.isActivated
+                      ? 'camera.tap_switch_general'.trSafe()
+                      : 'camera.tap_activate_hdl'.trSafe(),
+                  style: GoogleFonts.outfit(color: Colors.grey, fontSize: 12),
                 ),
-                ListTile(
-                  leading: Image.asset('assets/images/haidilao_panda2.png', width: 40),
-                  title: Text('camera.logo_panda2'.trSafe(), style: GoogleFonts.outfit(color: AppTheme.getTextPrimary(context))),
-                  trailing: _selectedLogoPath == 'assets/images/haidilao_panda2.png' ? const Icon(Icons.check_circle, color: AppTheme.primaryRed) : null,
-                  onTap: () {
-                    setState(() => _selectedLogoPath = 'assets/images/haidilao_panda2.png');
-                    AppSettingsService.setWatermarkLogo('assets/images/haidilao_panda2.png');
-                    Navigator.pop(ctx);
-                  },
-                ),
-              ]
+                trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16, color: Colors.grey),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const StoreActivationScreen(fromSettings: true)),
+                  ).then((_) {
+                    if (mounted) {
+                      setState(() {
+                        _selectedLogoPath = AppSettingsService.watermarkLogo;
+                      });
+                    }
+                  });
+                },
+              ),
             ],
             ),
           ),
         );
-      }
+      },
     );
-  }  Future<void> _toggleFlash() async {
-    if (_controller == null) return;
-    FlashMode nextMode;
-    switch (_flashMode) {
-      case FlashMode.off:
-        nextMode = FlashMode.auto;
-        break;
-      case FlashMode.auto:
-        nextMode = FlashMode.always;
-        break;
-      case FlashMode.always:
-        nextMode = FlashMode.torch;
-        break;
-      case FlashMode.torch:
-        nextMode = FlashMode.off;
-        break;
+  }
+
+  void _showLogoPickerModal() {
+    _toggleWatermark();
+  }
+
+  Future<void> _toggleFlash() async {
+    if (_controller == null || !_controller!.value.isInitialized) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('camera.flash_not_ready'.trSafe(), style: GoogleFonts.outfit(color: Colors.white)),
+          duration: const Duration(seconds: 1),
+          backgroundColor: Colors.black87,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    final bool isFrontCamera = _controller?.description.lensDirection == CameraLensDirection.front;
+    if (isFrontCamera) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('camera.flash_front_unavailable'.trSafe(), style: GoogleFonts.outfit(color: Colors.white)),
+          duration: const Duration(seconds: 1),
+          backgroundColor: Colors.black87,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    final modes = [FlashMode.off, FlashMode.auto, FlashMode.always, FlashMode.torch];
+    final currentIndex = modes.indexOf(_flashMode);
+
+    for (int step = 1; step <= modes.length; step++) {
+      final nextCandidate = modes[(currentIndex + step) % modes.length];
+      try {
+        await _controller!.setFlashMode(nextCandidate);
+        if (mounted) {
+          setState(() => _flashMode = nextCandidate);
+        }
+        return;
+      } catch (e) {
+        debugPrint('Flash mode $nextCandidate not supported: $e');
+      }
     }
 
     try {
-      await _controller!.setFlashMode(nextMode);
-      setState(() => _flashMode = nextMode);
-    } catch (e) {
-      debugPrint('Error setting flash mode: $e');
-    }
+      await _controller!.setFlashMode(FlashMode.off);
+      if (mounted) setState(() => _flashMode = FlashMode.off);
+    } catch (_) {}
   }
 
   Future<void> _toggleVideoRecording() async {
@@ -455,32 +2254,16 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       setState(() {
         _isRecordingVideo = true;
       });
-      if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                const Icon(Icons.fiber_manual_record_rounded, color: Colors.redAccent, size: 20),
-                const SizedBox(width: 8),
-                Text('camera.recording_started'.trSafe()),
-              ],
-            ),
-            duration: const Duration(seconds: 1),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
     } on CameraException catch (e) {
       debugPrint('Error starting video recording: $e');
       // If native camera session/ImageReader was invalidated, cleanly re-initialize
       await _initializeCamera();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            backgroundColor: Colors.red.shade900,
-            content: Text('${'camera.recording_failed'.trSafe()}: ${e.description ?? e.code}'),
-          ),
+        AppTheme.showCustomAlert(
+          context,
+          message: '${'camera.recording_failed'.trSafe()}: ${e.description ?? e.code}',
+          icon: Icons.error_outline_rounded,
+          duration: const Duration(seconds: 3),
         );
       }
     }
@@ -491,7 +2274,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
     final double fallbackWidth = MediaQuery.of(context).size.width;
     final double vfWidth = _viewfinderWidth > 0 ? _viewfinderWidth : fallbackWidth;
-    final String locStr = _currentLocation != null ? _currentLocation!.address : 'Haidilao Store Area';
+    final String locStr = _currentLocation.address;
 
     _videoTimer?.cancel();
 
@@ -504,65 +2287,61 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
       final File rawVideoFile = File(rawVideoXFile.path);
 
+      // Instant thumbnail extraction for immediate gallery box preview
+      String? initialThumb;
+      try {
+        initialThumb = await VideoWatermarkService.getVideoThumbnail(rawVideoFile.path);
+      } catch (_) {}
+      final String previewPath = initialThumb ?? rawVideoFile.path;
+
       if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
-                ),
-                const SizedBox(width: 12),
-                Text('camera.saving_video'.trSafe()),
-              ],
-            ),
-            duration: const Duration(seconds: 4),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
+        setState(() {
+          _lastPhotoFile = File(previewPath);
+          _photoCount++;
+        });
+        _triggerCaptureAnimation(File(previewPath));
       }
 
-      final File? savedVideo = await VideoWatermarkService.applyWatermarkAndSave(
-        inputVideoFile: rawVideoFile,
-        locationText: locStr,
-        targetAspectRatio: _aspectRatioValue,
-        viewfinderWidth: vfWidth,
-        logoAssetPath: _selectedLogoPath,
-        isWatermarkVisible: _isWatermarkVisible,
-        saveToPublicGallery: true,
-      );
+      final double vfHeight = _viewfinderHeight > 0 ? _viewfinderHeight : (vfWidth / _aspectRatioValue);
+      final bool isLandscape = _nativeOrientation == NativeDeviceOrientation.landscapeLeft ||
+          _nativeOrientation == NativeDeviceOrientation.landscapeRight;
+      final double effectiveRatio = isLandscape ? (vfHeight / vfWidth) : (vfWidth / vfHeight);
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                const Icon(Icons.check_circle_rounded, color: Colors.greenAccent, size: 20),
-                const SizedBox(width: 8),
-                Text('camera.recording_saved'.trSafe()),
-              ],
-            ),
-            duration: const Duration(seconds: 2),
-            behavior: SnackBarBehavior.floating,
-          ),
+      if (widget.isPickerMode) {
+        final File? savedVideo = await VideoWatermarkService.applyWatermarkAndSave(
+          inputVideoFile: rawVideoFile,
+          locationText: locStr,
+          targetAspectRatio: effectiveRatio,
+          viewfinderWidth: vfWidth,
+          logoAssetPath: _selectedLogoPath,
+          isWatermarkVisible: _isWatermarkVisible,
+          saveToPublicGallery: true,
+          orientationDegrees: _deviceDegrees,
         );
-
-        if (savedVideo != null && savedVideo.existsSync()) {
-          final String dotIndex = savedVideo.path.lastIndexOf('.') != -1
-              ? savedVideo.path.substring(0, savedVideo.path.lastIndexOf('.'))
-              : savedVideo.path;
-          final File thumbFile = File('${dotIndex}_thumb.jpg');
-          if (thumbFile.existsSync()) {
-            _triggerCaptureAnimation(thumbFile);
-          } else {
-            _triggerCaptureAnimation(savedVideo);
-          }
-          await _loadLatestPhotoInfo();
+        if (mounted && savedVideo != null && savedVideo.existsSync()) {
+          Navigator.pop(context, [
+            WatermarkedPhoto(
+              id: savedVideo.path,
+              path: savedVideo.path,
+              dateTaken: DateTime.now(),
+              locationText: locStr,
+              branchName: 'HDL-CAM Official',
+              fileSize: savedVideo.lengthSync(),
+            )
+          ]);
         }
+      } else {
+        // Enqueue to background watermark queue instantly without blocking UI
+        WatermarkQueueService.enqueueVideo(
+          rawVideoFile: rawVideoFile,
+          thumbnailPath: previewPath,
+          locationText: locStr,
+          targetAspectRatio: effectiveRatio,
+          viewfinderWidth: vfWidth,
+          logoAssetPath: _selectedLogoPath,
+          isWatermarkVisible: _isWatermarkVisible,
+          orientationDegrees: _deviceDegrees,
+        );
       }
     } on CameraException catch (e) {
       debugPrint('Error stopping video recording: $e');
@@ -572,104 +2351,160 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   Future<void> _switchCamera() async {
-    if (_cameras.length < 2) return;
-    _selectedCameraIndex = (_selectedCameraIndex + 1) % _cameras.length;
-    await _onNewCameraSelected(_cameras[_selectedCameraIndex]);
+    if (_isSwitchingLens || _isSwitchCoolingDown || _isCapturing || _isRecordingVideo) return;
+    _isSwitchingLens = true;
+
+    try {
+      if (_cameras.isEmpty || _frontCamera == null) {
+        try {
+          _cameras = await availableCameras();
+          final fCams = _cameras.where((c) => c.lensDirection == CameraLensDirection.front).toList();
+          final bCams = _cameras.where((c) => c.lensDirection == CameraLensDirection.back).toList();
+          if (fCams.isNotEmpty) _frontCamera = fCams.first;
+          if (bCams.isNotEmpty) _primaryBackCamera = bCams.first;
+        } catch (_) {}
+      }
+
+      final currentDesc = _controller?.description;
+      final frontCameras = _cameras.where((c) => c.lensDirection == CameraLensDirection.front).toList();
+      final backCameras = _cameras.where((c) => c.lensDirection == CameraLensDirection.back).toList();
+
+      final bool isCurrentlyBack = currentDesc == null || currentDesc.lensDirection == CameraLensDirection.back;
+      CameraDescription? target;
+
+      if (isCurrentlyBack) {
+        target = _frontCamera ?? (frontCameras.isNotEmpty ? frontCameras.first : null);
+      } else {
+        target = _primaryBackCamera ?? (backCameras.isNotEmpty ? backCameras.first : null);
+      }
+
+      if (target == null) {
+        final remaining = _cameras.where((c) => c != currentDesc).toList();
+        if (remaining.isNotEmpty) {
+          target = remaining.first;
+        }
+      }
+
+      if (target != null) {
+        _selectedCameraIndex = _cameras.indexOf(target);
+        await _onNewCameraSelected(target);
+      }
+    } catch (e) {
+      debugPrint('Error switching camera: $e');
+    } finally {
+      _isSwitchingLens = false;
+      _isSwitchCoolingDown = true;
+      Future.delayed(const Duration(milliseconds: 350), () {
+        _isSwitchCoolingDown = false;
+      });
+    }
   }
 
   Future<void> _takePicture() async {
-    if (_controller == null || !_controller!.value.isInitialized || _isCapturing) return;
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized || controller.value.isTakingPicture || _isCapturing) {
+      return;
+    }
 
     final double fallbackWidth = MediaQuery.of(context).size.width;
     final double vfWidth = _viewfinderWidth > 0 ? _viewfinderWidth : fallbackWidth;
-    final double targetRatio = _aspectRatioValue;
-    final LocationInfo? locInfo = _currentLocation;
+    final double vfHeight = _viewfinderHeight > 0 ? _viewfinderHeight : (vfWidth / _aspectRatioValue);
+    final bool isLandscape = _nativeOrientation == NativeDeviceOrientation.landscapeLeft ||
+        _nativeOrientation == NativeDeviceOrientation.landscapeRight;
+    final double targetRatio = isLandscape ? (vfHeight / vfWidth) : (vfWidth / vfHeight);
+    final LocationInfo locInfo = _currentLocation;
     final bool applyWm = _isWatermarkVisible;
+    final String logoPath = _selectedLogoPath;
+    final filterMatrix = _getColorMatrixList(_activeFilter);
 
-    setState(() => _isCapturing = true);
+    _isCapturing = true;
 
+    XFile? rawPhoto;
     try {
-      final XFile rawPhoto = await _controller!.takePicture();
-      final File rawFile = File(rawPhoto.path);
-
-      // Instantly release shutter button state & trigger fly animation into gallery icon
-      if (mounted) {
-        if (!widget.isPickerMode) {
-          setState(() => _isCapturing = false);
-          _triggerCaptureAnimation(rawFile);
-        } else {
-          // If in picker mode, keep capturing state true to show loading
-        }
-      }
-
-      // Process watermark encoding
-      Future<void> processPhoto() async {
-        try {
-          final File rawFile = File(rawPhoto.path);
-          final String locationStr = locInfo != null ? locInfo.address : 'Haidilao Store Area';
-
-          File? savedPhoto;
-          if (applyWm) {
-            savedPhoto = await WatermarkService.applyWatermarkAndSave(
-              imageFile: rawFile,
-              locationText: locationStr,
-              targetAspectRatio: targetRatio,
-              viewfinderWidth: vfWidth,
-              latitude: locInfo?.latitude,
-              longitude: locInfo?.longitude,
-              logoAssetPath: _selectedLogoPath,
-            );
-          } else {
-            // Save clean photo without watermark to Gal album
-            final Directory dir = await WatermarkService.getHaidilaoCameraDirectory();
-            final String filename = 'HDL_PHOTO_${DateTime.now().millisecondsSinceEpoch}.jpg';
-            final String targetPath = '${dir.path}${Platform.pathSeparator}$filename';
-            savedPhoto = await rawFile.copy(targetPath);
-            try {
-              await Gal.putImage(savedPhoto.path, album: 'HI CAM');
-            } catch (_) {}
-          }
-
-          if (await rawFile.exists()) {
-            await rawFile.delete();
-          }
-
-          if (savedPhoto != null && mounted) {
-            _loadLatestPhotoInfo();
-            if (widget.isPickerMode) {
-              final photoMeta = WatermarkedPhoto(
-                id: DateTime.now().millisecondsSinceEpoch.toString(),
-                path: savedPhoto.path,
-                dateTaken: DateTime.now(),
-                branchName: locationStr,
-                locationText: locationStr,
-                fileSize: await savedPhoto.length(),
-              );
-              if (mounted) Navigator.pop(context, [photoMeta]);
-            }
-          }
-        } catch (err) {
-          debugPrint('Background photo save error: $err');
-          if (mounted && widget.isPickerMode) setState(() => _isCapturing = false);
-        }
-      }
-
-      if (widget.isPickerMode) {
-        await processPhoto();
-      } else {
-        Future.microtask(processPhoto);
-      }
+      rawPhoto = await controller.takePicture();
     } catch (e) {
-      debugPrint('Error taking picture: $e');
+      debugPrint('Error taking picture on primary attempt: $e');
+      final errStr = e.toString().toLowerCase();
+      // Handle known native Camera2 ImageReader null or session failure by auto-recovering
+      if (errStr.contains('imagereader') || errStr.contains('null object reference') || errStr.contains('error')) {
+        debugPrint('Attempting auto-recovery for Camera2 ImageReader...');
+        try {
+          await _safeRecoverCamera();
+          final activeController = _controller;
+          if (activeController != null && activeController.value.isInitialized && !activeController.value.isTakingPicture) {
+            rawPhoto = await activeController.takePicture();
+          }
+        } catch (retryErr) {
+          debugPrint('Retry capture after auto-recovery also failed: $retryErr');
+        }
+      }
+    } finally {
+      _isCapturing = false;
+    }
+
+    if (rawPhoto == null) {
       if (mounted) {
-        setState(() => _isCapturing = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            backgroundColor: Colors.red.shade900,
-            content: Text('${'camera.capture_failed'.trSafe()}: $e'),
-          ),
+        AppTheme.showCustomAlert(
+          context,
+          message: 'camera.capture_failed'.trSafe(),
+          icon: Icons.error_outline_rounded,
+          duration: const Duration(seconds: 3),
         );
       }
+      return;
+    }
+
+    final File rawFile = File(rawPhoto.path);
+
+    // Instantly release shutter button state & trigger fly animation into gallery icon
+    if (mounted) {
+      setState(() {
+        _lastPhotoFile = rawFile;
+        _photoCount++;
+      });
+      _triggerCaptureAnimation(rawFile);
+    }
+
+    if (widget.isPickerMode) {
+      final File? savedPhoto = await WatermarkService.applyWatermarkAndSave(
+        imageFile: rawFile,
+        locationText: locInfo.address.isNotEmpty ? locInfo.address : 'HDL-CAM',
+        targetAspectRatio: targetRatio,
+        viewfinderWidth: vfWidth,
+        latitude: locInfo.latitude,
+        longitude: locInfo.longitude,
+        logoAssetPath: logoPath,
+        colorMatrix: filterMatrix,
+        orientationDegrees: _deviceDegrees,
+      );
+      if (savedPhoto != null) {
+        final int length = await savedPhoto.length();
+        if (mounted) {
+          final photoMeta = WatermarkedPhoto(
+            id: DateTime.now().millisecondsSinceEpoch.toString(),
+            path: savedPhoto.path,
+            dateTaken: DateTime.now(),
+            branchName: locInfo.address,
+            locationText: locInfo.address,
+            fileSize: length,
+          );
+          Navigator.pop(context, [photoMeta]);
+        }
+      }
+    } else {
+      // Enqueue to background watermark queue instantly without blocking UI
+      WatermarkQueueService.enqueuePhoto(
+        rawFile: rawFile,
+        locationText: locInfo.address.isNotEmpty ? locInfo.address : 'HDL-CAM',
+        targetAspectRatio: targetRatio,
+        viewfinderWidth: vfWidth,
+        latitude: locInfo.latitude,
+        longitude: locInfo.longitude,
+        logoAssetPath: logoPath,
+        isWatermarkVisible: applyWm,
+        colorMatrix: filterMatrix,
+        orientationDegrees: _deviceDegrees,
+      );
     }
   }
 
@@ -706,15 +2541,33 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
             children: [
               ListTile(
                 title: Text('Bahasa Indonesia', style: GoogleFonts.outfit(color: textPrimary)),
-                onTap: () { context.setLocale(const Locale('id')); Navigator.pop(ctx); },
+                trailing: context.locale.languageCode == 'id' ? const Icon(Icons.check_rounded, color: AppTheme.primaryRed) : null,
+                onTap: () {
+                  Navigator.pop(ctx);
+                  context.setLocale(const Locale('id'));
+                  LocaleService.update(const Locale('id'));
+                  setState(() {});
+                },
               ),
               ListTile(
                 title: Text('English', style: GoogleFonts.outfit(color: textPrimary)),
-                onTap: () { context.setLocale(const Locale('en')); Navigator.pop(ctx); },
+                trailing: context.locale.languageCode == 'en' ? const Icon(Icons.check_rounded, color: AppTheme.primaryRed) : null,
+                onTap: () {
+                  Navigator.pop(ctx);
+                  context.setLocale(const Locale('en'));
+                  LocaleService.update(const Locale('en'));
+                  setState(() {});
+                },
               ),
               ListTile(
                 title: Text('简体中文', style: GoogleFonts.outfit(color: textPrimary)),
-                onTap: () { context.setLocale(const Locale('zh')); Navigator.pop(ctx); },
+                trailing: context.locale.languageCode == 'zh' ? const Icon(Icons.check_rounded, color: AppTheme.primaryRed) : null,
+                onTap: () {
+                  Navigator.pop(ctx);
+                  context.setLocale(const Locale('zh'));
+                  LocaleService.update(const Locale('zh'));
+                  setState(() {});
+                },
               ),
             ],
           ),
@@ -724,838 +2577,1122 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }  @override
   Widget build(BuildContext context) {
     LocaleService.update(context.locale);
-    final Color bgColor = AppTheme.getBackgroundColor(context);
-    final Color surfaceColor = AppTheme.getSurfaceColor(context);
-    final Color cardColor = AppTheme.getCardColor(context);
     final bool isDark = ThemeService.isDarkMode;
+    final Color emptySpaceColor = isDark ? const Color(0xFF141518) : Colors.white;
+    final Color cardColor = isDark ? AppTheme.getCardColor(context) : const Color(0xFFF5F5F7);
+    final Color surfaceColor = isDark ? AppTheme.getSurfaceColor(context) : Colors.white;
 
     return Scaffold(
-      backgroundColor: bgColor,
+      backgroundColor: emptySpaceColor,
       body: SafeArea(
-        child: Column(
-          children: [
-            // 1. Ultra Elegant Top Title Bar OUTSIDE camera frame with Theme Switcher
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
-              color: surfaceColor,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  // Left-aligned Language Selector Button (Bahasa Indonesia, English, Mandarin)
-                  Positioned(
-                    left: 0,
-                    child: IconButton(
-                      icon: Icon(
-                        Icons.language_rounded,
-                        color: isDark ? AppTheme.haidilaoGold : AppTheme.primaryRed,
-                        size: 24,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final double screenW = constraints.maxWidth;
+            final double screenH = constraints.maxHeight;
+
+            // Heights for top sections outside camera frame
+            const double topHeaderH = 50.0;
+            const double topDividerH = 1.0;
+            const double topControlsH = 42.0;
+            const double totalTopH = topHeaderH + topDividerH + topControlsH;
+
+            // Minimum required space for bottom controls & footer (ensures ZERO overflow on all screen sizes)
+            const double minBottomH = 210.0;
+            final double maxCamH = (screenH - totalTopH - minBottomH).clamp(180.0, screenH);
+
+            double camH = screenW / _aspectRatioValue;
+            if (camH > maxCamH) {
+              camH = maxCamH;
+            }
+
+            _viewfinderWidth = screenW;
+            _viewfinderHeight = camH;
+
+            return Column(
+              children: [
+                // 1. Ultra Elegant Top Title Bar OUTSIDE camera frame with Theme Switcher (Original Layout)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+                  color: surfaceColor,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      // Left-aligned Language Selector Button (Bahasa Indonesia, English, Mandarin)
+                      Positioned(
+                        left: 0,
+                        child: IconButton(
+                          icon: const Icon(
+                            Icons.language_rounded,
+                            color: AppTheme.primaryRed,
+                            size: 24,
+                          ),
+                          onPressed: _showLanguageSelector,
+                          tooltip: 'Pilih Bahasa (Indonesia, English, 中文)',
+                        ),
                       ),
-                      onPressed: _showLanguageSelector,
-                      tooltip: 'Pilih Bahasa (Indonesia, English, 中文)',
+
+                      // HDL-CAM Center Title Badge
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            colors: [Color(0xFFB71C1C), Color(0xFFC62828), Color(0xFFD32F2F)],
+                          ),
+                          borderRadius: BorderRadius.circular(24),
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFFC62828).withOpacity(0.25),
+                              blurRadius: 8,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
+                          border: Border.all(color: Colors.white24, width: 1.2),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.star_rounded, color: Colors.white70, size: 14),
+                            const SizedBox(width: 6),
+                            Text(
+                              'HDL-CAM',
+                              style: GoogleFonts.outfit(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13,
+                                letterSpacing: 1.2,
+                                shadows: const [
+                                  Shadow(offset: Offset(0, 1), blurRadius: 2, color: Colors.black26),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const Icon(Icons.star_rounded, color: Colors.white70, size: 14),
+                          ],
+                        ),
+                      ),
+
+                      // Right-aligned Theme Switcher Button
+                      Positioned(
+                        right: 0,
+                        child: IconButton(
+                          icon: Icon(
+                            isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+                            color: AppTheme.primaryRed,
+                            size: 22,
+                          ),
+                          onPressed: () => ThemeService.toggleTheme(),
+                          tooltip: isDark ? 'Beralih ke Mode Terang' : 'Beralih ke Mode Gelap',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // 2. Elegant Divider Line between Header and Camera Controls Bar
+                Container(
+                  width: double.infinity,
+                  height: 1.0,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        Colors.transparent,
+                        isDark ? Colors.white.withOpacity(0.12) : Colors.black.withOpacity(0.08),
+                        isDark ? Colors.white.withOpacity(0.28) : Colors.black.withOpacity(0.18),
+                        isDark ? Colors.white.withOpacity(0.12) : Colors.black.withOpacity(0.08),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+
+                // 3. Camera Controls Bar OUTSIDE and ABOVE the frame (Flash, Kecerahan, Efek/Filter, Aspect Ratio, Switch Kamera)
+                Builder(
+                  builder: (context) {
+                    final Color defaultControlIconColor = isDark ? Colors.white70 : const Color(0xFF757575);
+                    return Container(
+                      width: double.infinity,
+                      color: Colors.transparent,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          // Flash Button
+                          IconButton(
+                            icon: Icon(
+                              _flashMode == FlashMode.off
+                                  ? Icons.flash_off_rounded
+                                  : _flashMode == FlashMode.auto
+                                      ? Icons.flash_auto_rounded
+                                      : _flashMode == FlashMode.always
+                                          ? Icons.flash_on_rounded
+                                          : Icons.highlight_rounded,
+                              color: _flashMode != FlashMode.off ? AppTheme.primaryRed : defaultControlIconColor,
+                              size: 20,
+                            ),
+                            onPressed: _toggleFlash,
+                            tooltip: 'Flash',
+                            constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+                            padding: const EdgeInsets.all(8),
+                          ),
+
+                          // Exposure / Brightness Toggle Button (Abu-abu selaras secara default, merah saat aktif)
+                          IconButton(
+                            icon: Icon(
+                              Icons.wb_sunny_rounded,
+                              color: _showBrightnessSlider ? AppTheme.primaryRed : defaultControlIconColor,
+                              size: 20,
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                _showBrightnessSlider = !_showBrightnessSlider;
+                                _showFilterSelector = false;
+                              });
+                              if (_showBrightnessSlider) {
+                                _startPopupAutoCloseTimer();
+                              } else {
+                                _popupAutoCloseTimer?.cancel();
+                              }
+                            },
+                            tooltip: 'Kecerahan Kamera',
+                            constraints: const BoxConstraints(),
+                            padding: const EdgeInsets.all(6),
+                          ),
+
+                          // Beauty & Color Filter Preset Toggle Button (Abu-abu selaras secara default, merah saat aktif)
+                          IconButton(
+                            icon: Icon(
+                              Icons.auto_fix_high_rounded,
+                              color: (_showFilterSelector || _activeFilter != 'original')
+                                  ? AppTheme.primaryRed
+                                  : defaultControlIconColor,
+                              size: 20,
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                _showFilterSelector = !_showFilterSelector;
+                                _showBrightnessSlider = false;
+                              });
+                              if (_showFilterSelector) {
+                                _startPopupAutoCloseTimer();
+                              } else {
+                                _popupAutoCloseTimer?.cancel();
+                              }
+                            },
+                            tooltip: 'Filter Efek & Cantik',
+                            constraints: const BoxConstraints(),
+                            padding: const EdgeInsets.all(6),
+                          ),
+
+                          // Camera Ratio Setting (4:3 / 4:5 / 1:1 / 3:5)
+                          InkWell(
+                            onTap: _toggleAspectRatio,
+                            borderRadius: BorderRadius.circular(20),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: isDark ? Colors.white.withOpacity(0.12) : Colors.black.withOpacity(0.06),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: isDark ? Colors.white24 : Colors.black12,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.aspect_ratio_rounded,
+                                    color: defaultControlIconColor,
+                                    size: 14,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    _aspectRatioMode,
+                                    style: GoogleFonts.outfit(
+                                      color: defaultControlIconColor,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+
+                          // Switch Camera (Front / Rear)
+                          IconButton(
+                            icon: Icon(
+                              Icons.cameraswitch_rounded,
+                              color: defaultControlIconColor,
+                              size: 20,
+                            ),
+                            onPressed: _switchCamera,
+                            tooltip: 'camera.btn_switch_camera'.trSafe(),
+                            constraints: const BoxConstraints(),
+                            padding: const EdgeInsets.all(6),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+
+                // 4. Camera Viewfinder Frame - Full Width Edge-to-Edge (Tanpa penanda garis siku di pojok)
+                Container(
+                  width: double.infinity,
+                  height: camH,
+                  color: Colors.black,
+                  child: ClipRect(
+                    child: Stack(
+                      children: [
+                        // 1. Camera live preview with GestureDetector
+                        Positioned.fill(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTapUp: (details) => _onTapToFocus(details, BoxConstraints.tightFor(width: screenW, height: camH)),
+                            onScaleStart: _handleScaleStart,
+                            onScaleUpdate: _handleScaleUpdate,
+                            onScaleEnd: _handleScaleEnd,
+                            child: (_isCameraInitialized && _controller != null && _controller!.value.isInitialized)
+                                ? FittedBox(
+                                    fit: BoxFit.cover,
+                                    child: SizedBox(
+                                      width: _controller!.value.previewSize?.height ?? 1,
+                                      height: _controller!.value.previewSize?.width ?? 1,
+                                      child: _getColorFilter(_activeFilter) != null
+                                          ? ColorFiltered(
+                                              colorFilter: _getColorFilter(_activeFilter)!,
+                                              child: CameraPreview(_controller!),
+                                            )
+                                          : CameraPreview(_controller!),
+                                    ),
+                                  )
+                                : GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () {
+                                      debugPrint('Tapped camera loading indicator, executing recovery...');
+                                      _safeRecoverCamera();
+                                    },
+                                    child: Container(
+                                      color: Colors.black,
+                                      alignment: Alignment.center,
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const SizedBox(
+                                            width: 32,
+                                            height: 32,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2.5,
+                                              color: AppTheme.primaryRed,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 12),
+                                          Text(
+                                            'camera.preparing_camera'.trSafe(),
+                                            style: GoogleFonts.outfit(
+                                              color: Colors.white70,
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                              letterSpacing: 0.5,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                          ),
+                        ),
+
+                          // 3. Tap-to-Focus Circle Ring Indicator
+                          if (_showFocusCircle && _focusPoint != null)
+                            Positioned(
+                              left: _focusPoint!.dx - 32,
+                              top: _focusPoint!.dy - 32,
+                              child: TweenAnimationBuilder<double>(
+                                tween: Tween(begin: 1.4, end: 1.0),
+                                duration: const Duration(milliseconds: 200),
+                                builder: (context, scale, child) {
+                                  return Transform.scale(
+                                    scale: scale,
+                                    child: Container(
+                                      width: 64,
+                                      height: 64,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        border: Border.all(color: AppTheme.primaryRed, width: 2),
+                                      ),
+                                      child: const Center(
+                                        child: Icon(Icons.center_focus_weak_rounded, color: AppTheme.primaryRed, size: 28),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+
+                          // 4. Floating Pinch-to-Zoom Badge Indicator
+                          if (_showPinchZoomBadge)
+                            Center(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withOpacity(0.68),
+                                  borderRadius: BorderRadius.circular(22),
+                                  border: Border.all(color: AppTheme.primaryRed, width: 1.5),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withOpacity(0.4),
+                                      blurRadius: 12,
+                                      spreadRadius: 2,
+                                    ),
+                                  ],
+                                ),
+                                child: Text(
+                                  '${_currentZoom.toStringAsFixed(1)}x',
+                                  style: GoogleFonts.outfit(
+                                    color: Colors.white,
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                    letterSpacing: 0.5,
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                          // 5. Interactive Brightness Slider
+                          if (_showBrightnessSlider)
+                            Positioned(
+                              top: 8,
+                              left: 12,
+                              right: 12,
+                              child: GestureDetector(
+                                onTap: _startPopupAutoCloseTimer,
+                                behavior: HitTestBehavior.opaque,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withOpacity(0.55),
+                                    borderRadius: BorderRadius.circular(30),
+                                    border: Border.all(color: Colors.white24),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.brightness_low_rounded, color: Colors.white70, size: 16),
+                                      Expanded(
+                                        child: SliderTheme(
+                                          data: SliderTheme.of(context).copyWith(
+                                            activeTrackColor: AppTheme.primaryRed,
+                                            inactiveTrackColor: Colors.white24,
+                                            thumbColor: Colors.white,
+                                            overlayColor: AppTheme.primaryRed.withOpacity(0.2),
+                                            trackHeight: 3,
+                                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                                          ),
+                                          child: Slider(
+                                            value: _currentExposure.clamp(_minExposure, _maxExposure),
+                                            min: _minExposure,
+                                            max: _maxExposure,
+                                            onChanged: (val) {
+                                              _setBrightness(val);
+                                            },
+                                          ),
+                                        ),
+                                      ),
+                                      const Icon(Icons.wb_sunny_rounded, color: AppTheme.primaryRed, size: 16),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        '${_currentExposure >= 0 ? '+' : ''}${_currentExposure.toStringAsFixed(1)}',
+                                        style: GoogleFonts.outfit(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      IconButton(
+                                        icon: const Icon(Icons.refresh_rounded, color: Colors.white70, size: 16),
+                                        constraints: const BoxConstraints(),
+                                        padding: const EdgeInsets.all(4),
+                                        onPressed: () {
+                                          _setBrightness(0.0);
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                          // 6. Interactive Filter Selector
+                          if (_showFilterSelector)
+                            Positioned(
+                              top: 8,
+                              left: 12,
+                              right: 12,
+                              child: GestureDetector(
+                                onTap: _startPopupAutoCloseTimer,
+                                behavior: HitTestBehavior.opaque,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withOpacity(0.55),
+                                    borderRadius: BorderRadius.circular(30),
+                                    border: Border.all(color: Colors.white24),
+                                  ),
+                                  child: SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    physics: const BouncingScrollPhysics(),
+                                    child: Row(
+                                      children: _filterPresets.map((f) {
+                                        final isSelected = _activeFilter == f['id'];
+                                        return GestureDetector(
+                                          onTap: () {
+                                            _startPopupAutoCloseTimer();
+                                            setState(() {
+                                              _activeFilter = f['id'] as String;
+                                            });
+                                          },
+                                          child: AnimatedContainer(
+                                            duration: const Duration(milliseconds: 150),
+                                            margin: const EdgeInsets.symmetric(horizontal: 3),
+                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                            decoration: BoxDecoration(
+                                              color: isSelected ? AppTheme.primaryRed : Colors.white.withOpacity(0.12),
+                                              borderRadius: BorderRadius.circular(20),
+                                              border: Border.all(
+                                                color: isSelected ? AppTheme.primaryRed : Colors.transparent,
+                                              ),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  f['icon'] as IconData,
+                                                  size: 13,
+                                                  color: isSelected ? Colors.white : Colors.white70,
+                                                ),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  (f['key'] as String).tr(),
+                                                  style: GoogleFonts.outfit(
+                                                    color: isSelected ? Colors.white : Colors.white70,
+                                                    fontSize: 11,
+                                                    fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        );
+                                      }).toList(),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                          // 8. Elegant Top-Center Recording Badge inside Camera Frame
+                          if (_isRecordingVideo)
+                            Builder(
+                              builder: (context) {
+                                double recTurns = 0.0;
+                                switch (_nativeOrientation) {
+                                  case NativeDeviceOrientation.landscapeLeft:
+                                    recTurns = 0.25;
+                                    break;
+                                  case NativeDeviceOrientation.landscapeRight:
+                                    recTurns = -0.25;
+                                    break;
+                                  case NativeDeviceOrientation.portraitDown:
+                                    recTurns = 0.5;
+                                    break;
+                                  case NativeDeviceOrientation.portraitUp:
+                                  case NativeDeviceOrientation.unknown:
+                                  default:
+                                    recTurns = 0.0;
+                                    break;
+                                }
+
+                                return Positioned(
+                                  top: 14,
+                                  left: 0,
+                                  right: 0,
+                                  child: Center(
+                                    child: AnimatedRotation(
+                                      turns: recTurns,
+                                      duration: const Duration(milliseconds: 250),
+                                      curve: Curves.easeInOutCubic,
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(30),
+                                        child: BackdropFilter(
+                                          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6.5),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withOpacity(0.55),
+                                              borderRadius: BorderRadius.circular(30),
+                                              border: Border.all(
+                                                color: Colors.white.withOpacity(0.20),
+                                                width: 1.0,
+                                              ),
+                                              boxShadow: [
+                                                BoxShadow(
+                                                  color: Colors.black.withOpacity(0.35),
+                                                  blurRadius: 12,
+                                                  offset: const Offset(0, 3),
+                                                ),
+                                              ],
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              crossAxisAlignment: CrossAxisAlignment.center,
+                                              children: [
+                                                // Pulsing Glowing Red Record Indicator
+                                                AnimatedContainer(
+                                                  duration: const Duration(milliseconds: 300),
+                                                  width: 8.5,
+                                                  height: 8.5,
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFFFF3B30),
+                                                    shape: BoxShape.circle,
+                                                    boxShadow: [
+                                                      BoxShadow(
+                                                        color: const Color(0xFFFF3B30).withOpacity(_videoRecordSeconds % 2 == 0 ? 0.9 : 0.25),
+                                                        blurRadius: _videoRecordSeconds % 2 == 0 ? 8 : 2,
+                                                        spreadRadius: _videoRecordSeconds % 2 == 0 ? 2 : 0,
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 7),
+                                                // "REC" Typography
+                                                Text(
+                                                  'REC',
+                                                  style: GoogleFonts.outfit(
+                                                    color: const Color(0xFFFF3B30),
+                                                    fontWeight: FontWeight.w800,
+                                                    fontSize: 12,
+                                                    letterSpacing: 1.5,
+                                                  ),
+                                                ),
+                                                // Elegant Vertical Divider
+                                                Container(
+                                                  width: 1.0,
+                                                  height: 12,
+                                                  margin: const EdgeInsets.symmetric(horizontal: 8),
+                                                  color: Colors.white.withOpacity(0.25),
+                                                ),
+                                                // Digital Stopwatch Timer
+                                                Text(
+                                                  _formatDuration(_videoRecordSeconds),
+                                                  style: GoogleFonts.outfit(
+                                                    color: Colors.white,
+                                                    fontWeight: FontWeight.w600,
+                                                    fontSize: 13,
+                                                    letterSpacing: 1.2,
+                                                    fontFeatures: const [ui.FontFeature.tabularFigures()],
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+
+                          // 9. TimeMark Style Live Watermark Overlay (Inside frame)
+                          if (_isWatermarkVisible)
+                            Builder(
+                              builder: (context) {
+                                double? wmLeft;
+                                double? wmTop;
+                                double? wmRight;
+                                double? wmBottom;
+                                int wmQuarterTurns = 0;
+                                Alignment wmAlign = Alignment.bottomLeft;
+
+                                switch (_nativeOrientation) {
+                                  case NativeDeviceOrientation.landscapeLeft:
+                                    wmLeft = 16;
+                                    wmTop = 24;
+                                    wmBottom = 74;
+                                    wmRight = null;
+                                    wmQuarterTurns = 1;
+                                    wmAlign = Alignment.topLeft;
+                                    break;
+                                  case NativeDeviceOrientation.landscapeRight:
+                                    wmRight = 16;
+                                    wmBottom = 24;
+                                    wmTop = 74;
+                                    wmLeft = null;
+                                    wmQuarterTurns = 3;
+                                    wmAlign = Alignment.bottomRight;
+                                    break;
+                                  case NativeDeviceOrientation.portraitDown:
+                                    wmRight = 16;
+                                    wmTop = 24;
+                                    wmLeft = 74;
+                                    wmBottom = null;
+                                    wmQuarterTurns = 2;
+                                    wmAlign = Alignment.topRight;
+                                    break;
+                                  case NativeDeviceOrientation.portraitUp:
+                                  case NativeDeviceOrientation.unknown:
+                                  default:
+                                    wmLeft = 16;
+                                    wmBottom = 24;
+                                    wmRight = 74;
+                                    wmTop = null;
+                                    wmQuarterTurns = 0;
+                                    wmAlign = Alignment.bottomLeft;
+                                    break;
+                                }
+
+                                return Positioned(
+                                  left: wmLeft,
+                                  top: wmTop,
+                                  right: wmRight,
+                                  bottom: wmBottom,
+                                  child: Align(
+                                    alignment: wmAlign,
+                                    child: RotatedBox(
+                                      quarterTurns: wmQuarterTurns,
+                                      child: _buildLiveWatermarkOverlayContent(context),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+
+                          // 10. Shutter Flash & Fly Animation
+                          if (_showShutterFlash)
+                            Positioned.fill(
+                              child: Container(color: Colors.white.withOpacity(0.85)),
+                            ),
+                          if (_flyingPhotoFile != null)
+                            Positioned.fill(
+                              child: KeyedSubtree(
+                                key: ValueKey(_flyAnimKey),
+                                child: TweenAnimationBuilder<double>(
+                                  tween: Tween(begin: 0.0, end: 1.0),
+                                  duration: const Duration(milliseconds: 500),
+                                  curve: Curves.easeInOutCubic,
+                                  builder: (context, progress, child) {
+                                    final flyingFile = _flyingPhotoFile;
+                                    if (flyingFile == null) return const SizedBox.shrink();
+                                    final Alignment align = Alignment.lerp(
+                                      Alignment.center,
+                                      const Alignment(-0.72, 0.82),
+                                      progress,
+                                    )!;
+                                    final double size = ui.lerpDouble(240.0, 52.0, progress)!;
+                                    final double opacity = progress > 0.85 ? (1.0 - progress) / 0.15 : 1.0;
+                                    return Align(
+                                      alignment: align,
+                                      child: Opacity(
+                                        opacity: opacity.clamp(0.0, 1.0),
+                                        child: Container(
+                                          width: size,
+                                          height: size,
+                                          decoration: BoxDecoration(
+                                            color: Colors.black,
+                                            borderRadius: BorderRadius.circular(ui.lerpDouble(16.0, 14.0, progress)!),
+                                            border: Border.all(color: AppTheme.primaryRed, width: 2),
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: AppTheme.primaryRed.withOpacity(0.5),
+                                                blurRadius: 10,
+                                              ),
+                                            ],
+                                            image: DecorationImage(
+                                              image: FileImage(flyingFile),
+                                              fit: BoxFit.cover,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+
+                          // 11. Dynamic Rotational Location Controls (GPS Button)
+                          Builder(
+                            builder: (context) {
+                              double? locLeft;
+                              double? locTop;
+                              double? locRight;
+                              double? locBottom;
+                              double locTurns = 0.0;
+
+                              switch (_nativeOrientation) {
+                                case NativeDeviceOrientation.landscapeLeft:
+                                  locLeft = 14;
+                                  locBottom = 14;
+                                  locTurns = 0.25;
+                                  break;
+                                case NativeDeviceOrientation.landscapeRight:
+                                  locRight = 14;
+                                  locTop = 14;
+                                  locTurns = -0.25;
+                                  break;
+                                case NativeDeviceOrientation.portraitDown:
+                                  locLeft = 14;
+                                  locTop = 14;
+                                  locTurns = 0.5;
+                                  break;
+                                case NativeDeviceOrientation.portraitUp:
+                                case NativeDeviceOrientation.unknown:
+                                default:
+                                  locRight = 14;
+                                  locBottom = 14;
+                                  locTurns = 0.0;
+                                  break;
+                              }
+
+                              return AnimatedPositioned(
+                                duration: const Duration(milliseconds: 300),
+                                curve: Curves.easeOutCubic,
+                                left: locLeft,
+                                top: locTop,
+                                right: locRight,
+                                bottom: locBottom,
+                                child: AnimatedRotation(
+                                  turns: locTurns,
+                                  duration: const Duration(milliseconds: 300),
+                                  curve: Curves.easeOutCubic,
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () => _fetchLocation(silent: false),
+                                    child: Container(
+                                      width: 44,
+                                      height: 44,
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withOpacity(0.55),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: const Color(0xFFE0E0E0).withOpacity(0.6),
+                                          width: 1.5,
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black.withOpacity(0.3),
+                                            blurRadius: 8,
+                                          ),
+                                        ],
+                                      ),
+                                      child: const Icon(
+                                        Icons.my_location_rounded,
+                                        color: Color(0xFFE0E0E0),
+                                        size: 22,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ],
+                      ),
                     ),
                   ),
 
-                  // HI CAM Center Title Badge
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFFB71C1C), Color(0xFFC62828), Color(0xFFD32F2F)],
-                      ),
-                      borderRadius: BorderRadius.circular(24),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFFC62828).withOpacity(0.25),
-                          blurRadius: 8,
-                          offset: const Offset(0, 3),
-                        ),
-                      ],
-                      border: Border.all(color: const Color(0xFFFFD700).withOpacity(0.7), width: 1.2),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+                // 3. Bottom Space Area (Centering Pilihan Logo & Controls in Empty Space with Footer Text)
+                Expanded(
+                  child: Container(
+                    width: double.infinity,
+                    color: emptySpaceColor,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Column(
                       children: [
-                        const Icon(Icons.star_rounded, color: AppTheme.haidilaoGold, size: 14),
-                        const SizedBox(width: 6),
-                        Text(
-                          'HI CAM',
-                          style: GoogleFonts.outfit(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w800,
-                            fontSize: 13,
-                            letterSpacing: 1.2,
-                            shadows: const [
-                              Shadow(offset: Offset(0, 1), blurRadius: 2, color: Colors.black26),
+                        const Spacer(),
+
+                        // Compact Horizontal Zoom Control (Transparent, ~1.5 cm, Shrinking Lines, Draggable)
+                        _buildCompactHorizontalZoomControl(),
+                        const SizedBox(height: 8),
+
+                        // Mode Selector Tabs (PILIH LOGO, KOLASE, TEMPLATE)
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          physics: const BouncingScrollPhysics(),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              _buildModeTab(
+                                label: 'camera.mode_watermark_on'.trSafe(),
+                                icon: Icons.image_rounded,
+                                isHighlighted: true,
+                                onTap: _showLogoPickerModal,
+                              ),
+                              _buildModeTab(
+                                label: 'camera.mode_collage'.trSafe(),
+                                icon: Icons.dashboard_customize_rounded,
+                                onTap: () {
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute(builder: (context) => const CollageScreen(photos: [])),
+                                  ).then((_) => _loadLatestPhotoInfo());
+                                },
+                              ),
+                              _buildModeTab(
+                                label: 'camera.mode_template'.trSafe(),
+                                icon: Icons.style_rounded,
+                                onTap: () {
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute(builder: (context) => const ComparisonTemplateScreen(photos: [])),
+                                  ).then((_) => _loadLatestPhotoInfo());
+                                },
+                              ),
                             ],
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        const Icon(Icons.star_rounded, color: AppTheme.haidilaoGold, size: 14),
-                      ],
-                    ),
-                  ),
+                        const SizedBox(height: 10),
 
-                  // Right-aligned Theme Switcher Button
-                  Positioned(
-                    right: 0,
-                    child: IconButton(
-                      icon: Icon(
-                        isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
-                        color: isDark ? AppTheme.haidilaoGold : AppTheme.primaryRed,
-                        size: 22,
-                      ),
-                      onPressed: () => ThemeService.toggleTheme(),
-                      tooltip: isDark ? 'Beralih ke Mode Terang' : 'Beralih ke Mode Gelap',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            // 2. Full-Width Camera Viewfinder (Mentok 100% Kiri & Kanan Tanpa Margin/Putih di Samping)
-            Expanded(
-              child: Container(
-                width: double.infinity,
-                color: surfaceColor,
-                child: Center(
-                  child: SizedBox(
-                    width: double.infinity, // Mentok 100% lebar layar kiri-kanan!
-                    child: AspectRatio(
-                      aspectRatio: _aspectRatioValue,
-                      child: Container(
-                        width: double.infinity,
-                        decoration: const BoxDecoration(
-                          color: Colors.black,
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            _viewfinderWidth = constraints.maxWidth;
-                            return Stack(
-                              children: [
-                                // 1. Camera Viewfinder Stream WITH Scoped Tap-To-Focus GestureDetector
-                                Positioned.fill(
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTapDown: (details) => _onTapToFocus(details, constraints),
-                                    child: (_isCameraInitialized && _controller != null && _controller!.value.isInitialized)
-                                        ? FittedBox(
-                                            fit: BoxFit.cover,
-                                            child: SizedBox(
-                                              width: _controller!.value.previewSize?.height ?? 1,
-                                              height: _controller!.value.previewSize?.width ?? 1,
-                                              child: CameraPreview(_controller!),
-                                            ),
-                                          )
-                                        : const Center(
-                                            child: CircularProgressIndicator(color: AppTheme.primaryRed),
+                        // Bottom Action Buttons (Gallery Thumbnail, Shutter Button, Quick Video Switch)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 20),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              // Gallery Thumbnail
+                              GestureDetector(
+                                onTap: _openGallery,
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    Container(
+                                      width: 48,
+                                      height: 48,
+                                      decoration: BoxDecoration(
+                                        color: cardColor,
+                                        borderRadius: BorderRadius.circular(13),
+                                        border: Border.all(color: AppTheme.primaryRed.withOpacity(0.8), width: 2),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black.withOpacity(0.08),
+                                            blurRadius: 6,
+                                            offset: const Offset(0, 2),
                                           ),
-                                  ),
-                                ),
-
-                                // 2. Tap-to-Focus Circle Ring Indicator
-                                if (_showFocusCircle && _focusPoint != null)
-                                  Positioned(
-                                    left: _focusPoint!.dx - 32,
-                                    top: _focusPoint!.dy - 32,
-                                    child: TweenAnimationBuilder<double>(
-                                      tween: Tween(begin: 1.4, end: 1.0),
-                                      duration: const Duration(milliseconds: 200),
-                                      builder: (context, scale, child) {
-                                        return Transform.scale(
-                                          scale: scale,
-                                          child: Container(
-                                            width: 64,
-                                            height: 64,
-                                            decoration: BoxDecoration(
-                                              shape: BoxShape.circle,
-                                              border: Border.all(color: AppTheme.haidilaoGold, width: 2),
+                                        ],
+                                        image: _lastPhotoFile != null && !_lastPhotoFile!.path.toLowerCase().endsWith('.mp4')
+                                            ? DecorationImage(
+                                                image: FileImage(_lastPhotoFile!),
+                                                fit: BoxFit.cover,
+                                              )
+                                            : null,
+                                      ),
+                                      child: _lastPhotoFile == null
+                                          ? Icon(Icons.photo_library, color: AppTheme.getTextSecondary(context), size: 22)
+                                          : (_lastPhotoFile!.path.toLowerCase().endsWith('.mp4')
+                                              ? const Center(child: Icon(Icons.videocam_rounded, color: Colors.white, size: 24))
+                                              : null),
+                                    ),
+                                    if (_photoCount > 0)
+                                      Positioned(
+                                        top: -6,
+                                        right: -6,
+                                        child: Container(
+                                          padding: const EdgeInsets.all(5),
+                                          decoration: const BoxDecoration(
+                                            color: AppTheme.primaryRed,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Text(
+                                            '$_photoCount',
+                                            style: GoogleFonts.outfit(
+                                              color: Colors.white,
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.bold,
                                             ),
-                                            child: const Center(
-                                              child: Icon(Icons.center_focus_weak_rounded, color: AppTheme.haidilaoGold, size: 28),
+                                          ),
+                                        ),
+                                      ),
+                                    ValueListenableBuilder<int>(
+                                      valueListenable: WatermarkQueueService.queueCountNotifier,
+                                      builder: (context, count, _) {
+                                        if (count <= 0) return const SizedBox.shrink();
+                                        return Positioned(
+                                          bottom: -4,
+                                          right: -4,
+                                          child: Container(
+                                            padding: const EdgeInsets.all(3),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withOpacity(0.85),
+                                              shape: BoxShape.circle,
+                                              border: Border.all(color: AppTheme.primaryRed, width: 1.5),
+                                            ),
+                                            child: const SizedBox(
+                                              width: 12,
+                                              height: 12,
+                                              child: CircularProgressIndicator(
+                                                color: AppTheme.primaryRed,
+                                                strokeWidth: 2,
+                                              ),
                                             ),
                                           ),
                                         );
                                       },
                                     ),
-                                  ),
-
-                                // 3. Top Control Bar INSIDE Camera Frame (Flash, Ratio Setting, Flip Camera)
-                                Positioned(
-                                  top: 12,
-                                  left: 16,
-                                  right: 16,
-                                  child: GestureDetector(
-                                    onTap: () {}, // Absorb tap so focus ring does not trigger
-                                    behavior: HitTestBehavior.opaque,
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withOpacity(0.45),
-                                        borderRadius: BorderRadius.circular(30),
-                                        border: Border.all(color: Colors.white24),
-                                      ),
-                                      child: Row(
-                                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                                        children: [
-                                          // Flash Button
-                                          IconButton(
-                                            icon: Icon(
-                                              _flashMode == FlashMode.off
-                                                  ? Icons.flash_off_rounded
-                                                  : _flashMode == FlashMode.auto
-                                                      ? Icons.flash_auto_rounded
-                                                      : _flashMode == FlashMode.always
-                                                          ? Icons.flash_on_rounded
-                                                          : Icons.highlight_rounded,
-                                              color: _flashMode != FlashMode.off ? AppTheme.haidilaoGold : Colors.white,
-                                              size: 20,
-                                            ),
-                                            onPressed: _toggleFlash,
-                                            tooltip: 'Flash',
-                                            constraints: const BoxConstraints(),
-                                            padding: const EdgeInsets.all(6),
-                                          ),
-
-                                          const SizedBox(width: 12),
-
-                                          // Camera Ratio Setting Button (3:5 / 4:3 / 1:1)
-                                          InkWell(
-                                            onTap: _toggleAspectRatio,
-                                            borderRadius: BorderRadius.circular(20),
-                                            child: Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                              decoration: BoxDecoration(
-                                                color: Colors.white.withOpacity(0.15),
-                                                borderRadius: BorderRadius.circular(16),
-                                                border: Border.all(color: Colors.white30),
-                                              ),
-                                              child: Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  const Icon(Icons.aspect_ratio_rounded, color: Colors.white, size: 16),
-                                                  const SizedBox(width: 4),
-                                                  Text(
-                                                    _aspectRatioMode,
-                                                    style: GoogleFonts.outfit(
-                                                      color: Colors.white,
-                                                      fontSize: 11,
-                                                      fontWeight: FontWeight.bold,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-
-                                          const SizedBox(width: 12),
-
-                                          // Camera Switcher (Front / Rear)
-                                          IconButton(
-                                            icon: const Icon(Icons.cameraswitch_rounded, color: Colors.white, size: 20),
-                                            onPressed: _switchCamera,
-                                            tooltip: 'camera.btn_switch_camera'.trSafe(),
-                                            constraints: const BoxConstraints(),
-                                            padding: const EdgeInsets.all(6),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
+                                  ],
                                 ),
-
-                                // Recording Timer Indicator Badge (When Recording Video)
-                                if (_isRecordingVideo)
-                                  Positioned(
-                                    top: 64,
-                                    left: 0,
-                                    right: 0,
-                                    child: Center(
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                                        decoration: BoxDecoration(
-                                          color: Colors.black.withOpacity(0.8),
-                                          borderRadius: BorderRadius.circular(20),
-                                          border: Border.all(color: Colors.redAccent, width: 1.5),
-                                          boxShadow: const [
-                                            BoxShadow(color: Colors.black45, blurRadius: 6),
-                                          ],
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            const Icon(Icons.fiber_manual_record_rounded, color: Colors.redAccent, size: 16),
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              'REC ${_formatDuration(_videoRecordSeconds)}',
-                                              style: GoogleFonts.outfit(
-                                                color: Colors.white,
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 13,
-                                                letterSpacing: 1.1,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-
-                                // 4. TimeMark Style Live Watermark Overlay (Bottom Left Area)
-                                if (_isWatermarkVisible)
-                                  Positioned(
-                                  left: 16,
-                                  right: 74,
-                                  bottom: 24,
-                                  child: GestureDetector(
-                                    onTap: _toggleWatermark, // Tap watermark overlay to toggle visibility
-                                    behavior: HitTestBehavior.opaque,
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        // Dynamic Layout based on logo
-                                        if (_selectedLogoPath == 'assets/images/haidilao_logo.png') ...[
-                                          // Standard Layout
-                                          Image.asset(
-                                            _selectedLogoPath,
-                                            height: 54,
-                                            fit: BoxFit.contain,
-                                          ),
-                                          const SizedBox(height: 6),
-                                        // Time, Vertical Line Divider, Date & Day Block
-                                        Row(
-                                          crossAxisAlignment: CrossAxisAlignment.center,
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Text(
-                                              DateFormat('HH:mm').format(_now),
-                                              style: GoogleFonts.outfit(
-                                                color: Colors.white,
-                                                fontSize: 38,
-                                                fontWeight: FontWeight.bold,
-                                                letterSpacing: -1,
-                                                height: 1,
-                                                shadows: const [
-                                                  Shadow(offset: Offset(1, 1), blurRadius: 5, color: Colors.black54),
-                                                ],
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            Container(
-                                              width: 1.5,
-                                              height: 30,
-                                              color: Colors.white.withOpacity(0.8),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            Column(
-                                              crossAxisAlignment: CrossAxisAlignment.start,
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Text(
-                                                  DateFormat('dd/MM/yyyy').format(_now),
-                                                  style: GoogleFonts.outfit(
-                                                    color: Colors.white,
-                                                    fontSize: 13,
-                                                    fontWeight: FontWeight.w600,
-                                                    height: 1.1,
-                                                    shadows: const [
-                                                      Shadow(offset: Offset(1, 1), blurRadius: 4, color: Colors.black54),
-                                                    ],
-                                                  ),
-                                                ),
-                                                const SizedBox(height: 2),
-                                                Text(
-                                                 DateFormat('EEEE', LocaleService.currentLocaleCode).format(_now),
-                                                  style: GoogleFonts.inter(
-                                                    color: Colors.white,
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w500,
-                                                    height: 1.1,
-                                                    shadows: const [
-                                                      Shadow(offset: Offset(1, 1), blurRadius: 4, color: Colors.black54),
-                                                    ],
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ],
-                                        ),
-                                        ] else ...[
-                                          // Custom Layout (Hi, Panda, App logo)
-                                          Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Transform.translate(
-                                                offset: const Offset(-12, 0),
-                                                child: Stack(
-                                                  alignment: Alignment.center,
-                                                  children: [
-                                                  // White Glow / Shadow
-                                                  ImageFiltered(
-                                                    imageFilter: ui.ImageFilter.blur(sigmaX: 3, sigmaY: 3),
-                                                    child: ColorFiltered(
-                                                      colorFilter: const ColorFilter.mode(Colors.white, BlendMode.srcATop),
-                                                      child: Image.asset(
-                                                        _selectedLogoPath,
-                                                        height: 120,
-                                                        fit: BoxFit.contain,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  // Real Image
-                                                  Image.asset(
-                                                    _selectedLogoPath,
-                                                    height: 120,
-                                                    fit: BoxFit.contain,
-                                                  ),
-                                                ],
-                                              ),
-                                              ),
-                                              const SizedBox(height: 6),
-                                                // Time, Vertical Line Divider, Date & Day Block
-                                                Row(
-                                                  crossAxisAlignment: CrossAxisAlignment.center,
-                                                  mainAxisSize: MainAxisSize.min,
-                                                  children: [
-                                                    Text(
-                                                      DateFormat('HH:mm').format(_now),
-                                                      style: GoogleFonts.outfit(
-                                                        color: Colors.white,
-                                                        fontSize: 38,
-                                                        fontWeight: FontWeight.bold,
-                                                        letterSpacing: -1,
-                                                        height: 1,
-                                                        shadows: const [
-                                                          Shadow(offset: Offset(1, 1), blurRadius: 5, color: Colors.black54),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                    Container(
-                                                      width: 1.5,
-                                                      height: 30,
-                                                      color: Colors.white.withOpacity(0.8),
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                    Column(
-                                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                                      mainAxisSize: MainAxisSize.min,
-                                                      children: [
-                                                        Text(
-                                                          DateFormat('dd/MM/yyyy').format(_now),
-                                                          style: GoogleFonts.outfit(
-                                                            color: Colors.white,
-                                                            fontSize: 13,
-                                                            fontWeight: FontWeight.w600,
-                                                            height: 1.1,
-                                                            shadows: const [
-                                                              Shadow(offset: Offset(1, 1), blurRadius: 4, color: Colors.black54),
-                                                            ],
-                                                          ),
-                                                        ),
-                                                        const SizedBox(height: 2),
-                                                        Text(
-                                                          DateFormat('EEEE', LocaleService.currentLocaleCode).format(_now),
-                                                          style: GoogleFonts.inter(
-                                                            color: Colors.white,
-                                                            fontSize: 12,
-                                                            fontWeight: FontWeight.w500,
-                                                            height: 1.1,
-                                                            shadows: const [
-                                                              Shadow(offset: Offset(1, 1), blurRadius: 4, color: Colors.black54),
-                                                            ],
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ],
-                                                ),
-                                            ],
-                                          )
-                                        ],
-                                        const SizedBox(height: 4),
-
-                                        // Multi-line Geocoded Address
-                                        Text(
-                                          _isLoadingLocation
-                                              ? 'Mendeteksi GPS akurat...'
-                                              : (_currentLocation != null ? _currentLocation!.address : 'Jl. Kb. Kacang III No.10, RT.10, Kb. Kacang, Kecamatan Tanah Abang, Kota Jakarta Pusat, Daerah Khusus Ibukota Jakarta 10240'),
-                                          style: GoogleFonts.inter(
-                                            color: Colors.white,
-                                            fontSize: 12,
-                                            height: 1.3,
-                                            fontWeight: FontWeight.w400,
-                                            shadows: const [
-                                              Shadow(offset: Offset(1, 1), blurRadius: 5, color: Colors.black),
-                                              Shadow(offset: Offset(-1, -1), blurRadius: 5, color: Colors.black),
-                                            ],
-                                          ),
-                                          maxLines: 3,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-
-            // Shutter Flash & Fly-to-Gallery Animation Overlays
-            if (_showShutterFlash)
-              Positioned.fill(
-                child: Container(
-                  color: Colors.white.withOpacity(0.85),
-                ),
-              ),
-
-            if (_flyingPhotoFile != null)
-              Positioned.fill(
-                child: KeyedSubtree(
-                  key: ValueKey(_flyAnimKey),
-                  child: TweenAnimationBuilder<double>(
-                    tween: Tween(begin: 0.0, end: 1.0),
-                    duration: const Duration(milliseconds: 500),
-                    curve: Curves.easeInOutCubic,
-                    builder: (context, progress, child) {
-                      final Alignment align = Alignment.lerp(
-                        Alignment.center,
-                        const Alignment(-0.72, 0.82),
-                        progress,
-                      )!;
-
-                      final double size = ui.lerpDouble(240.0, 52.0, progress)!;
-                      final double opacity = progress > 0.85 ? (1.0 - progress) / 0.15 : 1.0;
-
-                      return Align(
-                        alignment: align,
-                        child: Opacity(
-                          opacity: opacity.clamp(0.0, 1.0),
-                          child: Container(
-                            width: size,
-                            height: size,
-                            decoration: BoxDecoration(
-                              color: Colors.black,
-                              borderRadius: BorderRadius.circular(ui.lerpDouble(16.0, 14.0, progress)!),
-                              border: Border.all(color: AppTheme.haidilaoGold, width: 2),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: AppTheme.primaryRed.withOpacity(0.5),
-                                  blurRadius: 10,
-                                ),
-                              ],
-                              image: DecorationImage(
-                                image: FileImage(_flyingPhotoFile!),
-                                fit: BoxFit.cover,
                               ),
-                            ),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ),
 
-                                                                // 5. Bottom Right Controls Overlay (Scrollable Continuous Zoom Wheel + Grey-White GPS Location Pin Button)
-                                Positioned(
-                                  right: 14,
-                                  bottom: 16,
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    crossAxisAlignment: CrossAxisAlignment.center,
-                                    children: [
-                                      // Scrollable Continuous Zoom Wheel (1.0x, 1.1x, 1.2x, ...)
-                                      GestureDetector(
-                                        onTap: () {}, // Absorb tap so focus ring does not trigger when scrolling zoom
-                                        behavior: HitTestBehavior.opaque,
-                                        child: _buildScrollableZoomSelector(),
-                                      ),
-                                      const SizedBox(height: 10),
-
-                                      // GPS Location Pin Refresh Button (Subtle Grey-White Theme)
-                                      GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onTap: _fetchLocation,
-                                        child: Container(
-                                          width: 44,
-                                          height: 44,
-                                          decoration: BoxDecoration(
-                                            color: Colors.black.withOpacity(0.55),
-                                            shape: BoxShape.circle,
-                                            border: Border.all(color: const Color(0xFFE0E0E0).withOpacity(0.6), width: 1.5),
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: Colors.black.withOpacity(0.3),
-                                                blurRadius: 8,
-                                              ),
-                                            ],
-                                          ),
-                                          child: _isLoadingLocation
-                                              ? const Padding(
-                                                  padding: EdgeInsets.all(10),
-                                                  child: CircularProgressIndicator(color: Color(0xFFE0E0E0), strokeWidth: 2),
-                                                )
-                                              : const Icon(
-                                                  Icons.my_location_rounded,
-                                                  color: Color(0xFFE0E0E0),
-                                                  size: 22,
-                                                ),
-                                        ),
+                              // Sleek Shutter Button (Handles Photo & Video Modes - Instant Tap Tap, No Spinner)
+                              GestureDetector(
+                                onTap: _isCapturing
+                                    ? null
+                                    : (_selectedMode == 'VIDEO' ? _toggleVideoRecording : _takePicture),
+                                child: Container(
+                                  width: 70,
+                                  height: 70,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: _selectedMode == 'VIDEO'
+                                          ? Colors.redAccent.withOpacity(0.3)
+                                          : AppTheme.primaryRed.withOpacity(0.25),
+                                      width: 4,
+                                    ),
+                                    color: surfaceColor,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: (_selectedMode == 'VIDEO' ? Colors.redAccent : AppTheme.primaryRed).withOpacity(0.2),
+                                        blurRadius: 12,
+                                        spreadRadius: 2,
                                       ),
                                     ],
                                   ),
-                                ),
-                              ],
-                            );
-                          },
-                        ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-
-
-            // 2. Bottom Space Area with Clean Dynamic Theme & Harmonious Controls
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.only(top: 14, bottom: 20),
-              decoration: BoxDecoration(
-                color: surfaceColor,
-                boxShadow: const [
-                  BoxShadow(
-                    color: Colors.black26,
-                    blurRadius: 10,
-                    offset: Offset(0, -2),
-                  ),
-                ],
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Scrollable Mode Selector Tabs (TEMPLATE, KOLASE, EDIT, WATERMARK, STAMP)
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        _buildModeTab(
-                          label: _isWatermarkVisible ? 'camera.mode_watermark_on'.trSafe() : 'camera.mode_watermark_off'.trSafe(),
-                          icon: _isWatermarkVisible ? Icons.branding_watermark_rounded : Icons.branding_watermark_outlined,
-                          isHighlighted: _isWatermarkVisible,
-                          onTap: _toggleWatermark,
-                        ),
-                        _buildModeTab(
-                          label: 'camera.mode_collage'.trSafe(),
-                          icon: Icons.dashboard_customize_rounded,
-                          onTap: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (context) => const CollageScreen(photos: [])),
-                            ).then((_) => _loadLatestPhotoInfo());
-                          },
-                        ),
-                        _buildModeTab(
-                          label: 'camera.mode_template'.trSafe(),
-                          icon: Icons.style_rounded,
-                          onTap: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (context) => const ComparisonTemplateScreen(photos: [])),
-                            ).then((_) => _loadLatestPhotoInfo());
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-
-                  // Bottom Action Buttons (Gallery Thumbnail, Shutter Button, Manage Shortcut)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 32),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        // Gallery Thumbnail & Count Badge
-                        GestureDetector(
-                          onTap: _openGallery,
-                          child: Stack(
-                            clipBehavior: Clip.none,
-                            children: [
-                              Container(
-                                width: 52,
-                                height: 52,
-                                decoration: BoxDecoration(
-                                  color: cardColor,
-                                  borderRadius: BorderRadius.circular(14),
-                                  border: Border.all(color: AppTheme.primaryRed.withOpacity(0.8), width: 2),
-                                  image: _lastPhotoFile != null && !_lastPhotoFile!.path.toLowerCase().endsWith('.mp4')
-                                      ? DecorationImage(
-                                          image: FileImage(_lastPhotoFile!),
-                                          fit: BoxFit.cover,
-                                        )
-                                      : null,
-                                ),
-                                child: _lastPhotoFile == null
-                                    ? Icon(Icons.photo_library, color: AppTheme.getTextSecondary(context), size: 24)
-                                    : (_lastPhotoFile!.path.toLowerCase().endsWith('.mp4')
-                                        ? const Center(child: Icon(Icons.videocam_rounded, color: Colors.white, size: 26))
-                                        : null),
-                              ),
-                              if (_photoCount > 0)
-                                Positioned(
-                                  top: -6,
-                                  right: -6,
-                                  child: Container(
-                                    padding: const EdgeInsets.all(5),
-                                    decoration: const BoxDecoration(
-                                      color: AppTheme.primaryRed,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Text(
-                                      '$_photoCount',
-                                      style: GoogleFonts.outfit(
-                                        color: Colors.white,
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.bold,
+                                  child: Center(
+                                    child: Container(
+                                      width: 56,
+                                      height: 56,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: _selectedMode == 'VIDEO' ? Colors.redAccent : AppTheme.primaryRed,
+                                          width: 3,
+                                        ),
+                                      ),
+                                      child: Center(
+                                        child: _selectedMode == 'VIDEO'
+                                            ? AnimatedContainer(
+                                                key: const ValueKey('video_shutter_btn'),
+                                                duration: const Duration(milliseconds: 200),
+                                                width: _isRecordingVideo ? 26 : 44,
+                                                height: _isRecordingVideo ? 26 : 44,
+                                                decoration: BoxDecoration(
+                                                  color: Colors.redAccent,
+                                                  borderRadius: BorderRadius.circular(_isRecordingVideo ? 6 : 22),
+                                                ),
+                                                child: Icon(
+                                                  _isRecordingVideo ? Icons.stop_rounded : Icons.videocam_rounded,
+                                                  color: Colors.white,
+                                                  size: _isRecordingVideo ? 18 : 24,
+                                                ),
+                                              )
+                                            : AnimatedContainer(
+                                                key: const ValueKey('photo_shutter_btn'),
+                                                duration: const Duration(milliseconds: 100),
+                                                width: 44,
+                                                height: 44,
+                                                decoration: BoxDecoration(
+                                                  color: AppTheme.primaryRed,
+                                                  borderRadius: BorderRadius.circular(22),
+                                                ),
+                                              ),
                                       ),
                                     ),
                                   ),
                                 ),
+                              ),
+
+                              // Quick Video Mode Toggle Button
+                              GestureDetector(
+                                onTap: () {
+                                  setState(() {
+                                    _selectedMode = _selectedMode == 'VIDEO' ? 'FOTO' : 'VIDEO';
+                                  });
+                                },
+                                child: Container(
+                                  width: 48,
+                                  height: 48,
+                                  decoration: BoxDecoration(
+                                    color: _selectedMode == 'VIDEO' ? Colors.redAccent.withOpacity(0.15) : cardColor,
+                                    borderRadius: BorderRadius.circular(13),
+                                    border: Border.all(
+                                      color: _selectedMode == 'VIDEO' ? Colors.redAccent : AppTheme.primaryRed.withOpacity(0.8),
+                                      width: 2,
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withOpacity(0.08),
+                                        blurRadius: 6,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
+                                  child: Center(
+                                    child: Icon(
+                                      _selectedMode == 'VIDEO' ? Icons.camera_alt_rounded : Icons.videocam_rounded,
+                                      color: _selectedMode == 'VIDEO'
+                                          ? Colors.redAccent
+                                          : AppTheme.primaryRed,
+                                      size: 24,
+                                    ),
+                                  ),
+                                ),
+                              ),
                             ],
                           ),
                         ),
 
-                        // Sleek Shutter Button (Handles Photo & Video Modes)
-                        GestureDetector(
-                          onTap: _isCapturing
-                              ? null
-                              : (_selectedMode == 'VIDEO' ? _toggleVideoRecording : _takePicture),
-                          child: Container(
-                            width: 76,
-                            height: 76,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: _selectedMode == 'VIDEO'
-                                    ? Colors.redAccent.withOpacity(0.3)
-                                    : AppTheme.primaryRed.withOpacity(0.25),
-                                width: 4,
-                              ),
-                              color: surfaceColor,
-                              boxShadow: [
-                                BoxShadow(
-                                  color: (_selectedMode == 'VIDEO' ? Colors.redAccent : AppTheme.primaryRed).withOpacity(0.2),
-                                  blurRadius: 12,
-                                  spreadRadius: 2,
-                                ),
+                        const Spacer(),
+
+                        // Elegant Soft Divider Line above Footer
+                        Container(
+                          margin: const EdgeInsets.symmetric(horizontal: 28),
+                          height: 1.0,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                Colors.transparent,
+                                isDark ? Colors.white.withOpacity(0.12) : Colors.black.withOpacity(0.08),
+                                isDark ? Colors.white.withOpacity(0.30) : Colors.black.withOpacity(0.20),
+                                isDark ? Colors.white.withOpacity(0.12) : Colors.black.withOpacity(0.08),
+                                Colors.transparent,
                               ],
-                            ),
-                            child: Center(
-                              child: Container(
-                                width: 62,
-                                height: 62,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: _selectedMode == 'VIDEO' ? Colors.redAccent : AppTheme.primaryRed,
-                                    width: 3,
-                                  ),
-                                ),
-                                child: Center(
-                                  child: _selectedMode == 'VIDEO'
-                                      ? AnimatedContainer(
-                                          duration: const Duration(milliseconds: 200),
-                                          width: _isRecordingVideo ? 28 : 48,
-                                          height: _isRecordingVideo ? 28 : 48,
-                                          decoration: BoxDecoration(
-                                            color: Colors.redAccent,
-                                            borderRadius: BorderRadius.circular(_isRecordingVideo ? 6 : 24),
-                                          ),
-                                          child: Icon(
-                                            _isRecordingVideo ? Icons.stop_rounded : Icons.videocam_rounded,
-                                            color: Colors.white,
-                                            size: _isRecordingVideo ? 20 : 26,
-                                          ),
-                                        )
-                                      : AnimatedContainer(
-                                          duration: const Duration(milliseconds: 150),
-                                          width: _isCapturing ? 32 : 48,
-                                          height: _isCapturing ? 32 : 48,
-                                          decoration: BoxDecoration(
-                                            shape: BoxShape.circle,
-                                            color: _isCapturing ? AppTheme.haidilaoGold : AppTheme.primaryRed,
-                                          ),
-                                          child: _isCapturing
-                                              ? const Padding(
-                                                  padding: EdgeInsets.all(8),
-                                                  child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
-                                                )
-                                              : null,
-                                        ),
-                                ),
-                              ),
                             ),
                           ),
                         ),
+                        const SizedBox(height: 5),
 
-                        // Quick Video Mode Toggle Button (Disamping Tombol Kamera - Balanced 52x52 Box Container)
-                        GestureDetector(
-                          onTap: () {
-                            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Row(
-                                  children: [
-                                    const Icon(Icons.info_outline_rounded, color: Colors.amberAccent, size: 20),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        'camera.video_under_development'.trSafe(),
-                                        style: GoogleFonts.outfit(color: Colors.white, fontWeight: FontWeight.w600),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                backgroundColor: const Color(0xFF1E1E1E),
-                                duration: const Duration(seconds: 2),
-                                behavior: SnackBarBehavior.floating,
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                              ),
-                            );
-                          },
-                          child: Container(
-                            width: 52,
-                            height: 52,
-                            decoration: BoxDecoration(
-                              color: _selectedMode == 'VIDEO' ? Colors.redAccent.withOpacity(0.15) : cardColor,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: _selectedMode == 'VIDEO' ? Colors.redAccent : AppTheme.primaryRed.withOpacity(0.8),
-                                width: 2,
-                              ),
-                            ),
-                            child: Center(
-                              child: Icon(
-                                _selectedMode == 'VIDEO' ? Icons.camera_alt_rounded : Icons.videocam_rounded,
-                                color: _selectedMode == 'VIDEO'
-                                    ? Colors.redAccent
-                                    : (isDark ? AppTheme.haidilaoGold : AppTheme.primaryRed),
-                                size: 26,
-                              ),
+                        // HDL-CAM Documentation System Footer Text
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Text(
+                            'HDL-CAM Documentation System',
+                            style: GoogleFonts.outfit(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 1.5,
+                              color: isDark ? Colors.white38 : Colors.black45,
                             ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                ],
-              ),
-            ),
-          ],
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -1609,57 +3746,380 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
-  Widget _buildScrollableZoomSelector() {
-    final String currentZoomFormatted = _currentZoom.toStringAsFixed(1);
-    final int selectedIndex = _zoomLevels
-        .indexWhere((val) => val.toStringAsFixed(1) == currentZoomFormatted)
-        .clamp(0, _zoomLevels.length - 1);
+  Widget _buildCompactHorizontalZoomControl() {
+    final bool isDark = ThemeService.isDarkMode;
+    const Color activeColor = AppTheme.primaryRed;
+    final Color inactiveColor = isDark ? Colors.white : const Color(0xFF333333);
 
-    return Container(
-      width: 48,
-      height: 135,
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.55),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: Colors.white24, width: 1.2),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.35),
-            blurRadius: 8,
-          ),
-        ],
-      ),
-      child: ListWheelScrollView.useDelegate(
-        controller: _zoomScrollController,
-        itemExtent: 26,
-        perspective: 0.003,
-        diameterRatio: 1.2,
-        physics: const FixedExtentScrollPhysics(),
-        onSelectedItemChanged: (index) {
-          if (index >= 0 && index < _zoomLevels.length) {
-            _setZoom(_zoomLevels[index]);
-          }
+    return Center(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragUpdate: (details) {
+          final double delta = details.delta.dx * 0.025;
+          final double newZoom = (_currentZoom + delta).clamp(_minZoom, _maxZoom);
+          _setZoom(newZoom);
         },
-        childDelegate: ListWheelChildBuilderDelegate(
-          childCount: _zoomLevels.length,
-          builder: (context, index) {
-            final zoomVal = _zoomLevels[index];
-            final isSelected = index == selectedIndex;
-            return Center(
-              child: AnimatedDefaultTextStyle(
-                duration: const Duration(milliseconds: 150),
+        onTap: () {
+          double nextZoom = 1.0;
+          if (_currentZoom < 1.4) {
+            nextZoom = 2.0.clamp(_minZoom, _maxZoom);
+          } else if (_currentZoom < 2.4) {
+            nextZoom = 3.0.clamp(_minZoom, _maxZoom);
+          } else if (_minZoom < 0.9) {
+            nextZoom = _minZoom;
+          } else {
+            nextZoom = 1.0;
+          }
+          _setZoom(nextZoom);
+        },
+        child: Container(
+          width: 72,
+          color: Colors.transparent,
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Text(
+                '${_currentZoom.toStringAsFixed(1)}x',
                 style: GoogleFonts.outfit(
-                  color: isSelected ? Colors.white : Colors.white54,
-                  fontSize: isSelected ? 13 : 10,
-                  fontWeight: isSelected ? FontWeight.w800 : FontWeight.w500,
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                  color: activeColor,
+                  letterSpacing: 0.3,
+                  height: 1.1,
+                  shadows: isDark
+                      ? const [Shadow(offset: Offset(0, 1), blurRadius: 2, color: Colors.black54)]
+                      : null,
                 ),
-                child: Text('${zoomVal.toStringAsFixed(1)}x'),
               ),
-            );
-          },
+              const SizedBox(height: 3),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 1.2,
+                    height: 3,
+                    decoration: BoxDecoration(
+                      color: inactiveColor.withOpacity(0.25),
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    width: 1.2,
+                    height: 5,
+                    decoration: BoxDecoration(
+                      color: inactiveColor.withOpacity(0.40),
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    width: 1.4,
+                    height: 7.5,
+                    decoration: BoxDecoration(
+                      color: inactiveColor.withOpacity(0.65),
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    width: 1.8,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: activeColor,
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    width: 1.4,
+                    height: 7.5,
+                    decoration: BoxDecoration(
+                      color: inactiveColor.withOpacity(0.65),
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    width: 1.2,
+                    height: 5,
+                    decoration: BoxDecoration(
+                      color: inactiveColor.withOpacity(0.40),
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    width: 1.2,
+                    height: 3,
+                    decoration: BoxDecoration(
+                      color: inactiveColor.withOpacity(0.25),
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
+
+  Widget _buildLiveWatermarkOverlayContent(BuildContext context) {
+    final String timeStr = DateFormat('HH:mm').format(_now);
+    final String dateStr = DateFormat('dd/MM/yyyy').format(_now);
+    final String dayStr = DateFormat('EEEE', LocaleService.currentLocaleCode).format(_now);
+
+    final TextPainter timePainter = TextPainter(
+      text: TextSpan(
+        text: timeStr,
+        style: GoogleFonts.outfit(
+          fontSize: 38,
+          fontWeight: FontWeight.bold,
+          letterSpacing: -1,
+          height: 1,
+        ),
+      ),
+      textDirection: ui.TextDirection.ltr,
+    )..layout();
+
+    final TextPainter datePainter = TextPainter(
+      text: TextSpan(
+        text: dateStr,
+        style: GoogleFonts.outfit(
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          height: 1.1,
+        ),
+      ),
+      textDirection: ui.TextDirection.ltr,
+    )..layout();
+
+    final TextPainter dayPainter = TextPainter(
+      text: TextSpan(
+        text: dayStr,
+        style: GoogleFonts.inter(
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+          height: 1.1,
+        ),
+      ),
+      textDirection: ui.TextDirection.ltr,
+    )..layout();
+
+    final double dateColWidth = datePainter.width > dayPainter.width
+        ? datePainter.width
+        : dayPainter.width;
+    final double timeDateBlockWidth = timePainter.width + 17.5 + dateColWidth;
+    final bool isLandscape = _nativeOrientation == NativeDeviceOrientation.landscapeLeft ||
+        _nativeOrientation == NativeDeviceOrientation.landscapeRight;
+    final double maxTextWidth = isLandscape ? 400.0 : (_viewfinderWidth > 0 ? (_viewfinderWidth - 16 - 74) : 300.0);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_selectedLogoPath.isNotEmpty) ...[
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _showLogoSettingsModal,
+            child: Transform.translate(
+              offset: Offset(_currentLogoOffsetX, _currentLogoOffsetY),
+              child: Transform.scale(
+                scale: _currentLogoScale,
+                alignment: Alignment.bottomLeft,
+                child: Builder(
+                  builder: (context) {
+                    if (_selectedLogoPath.contains('hi_logo') || _selectedLogoPath.contains('default_logo1') || _selectedLogoPath.contains('hdl_logo_2')) {
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Image(
+                            image: BrandAssetService.getImageProvider(_selectedLogoPath),
+                            height: 112,
+                            alignment: Alignment.centerLeft,
+                            fit: BoxFit.contain,
+                          ),
+                          const SizedBox(height: 4),
+                        ],
+                      );
+                    } else if (_selectedLogoPath.contains('mascot_1') ||
+                        _selectedLogoPath.contains('panda1') ||
+                        _selectedLogoPath.contains('hdl_panda_1') ||
+                        _selectedLogoPath.contains('hdl_panda.') ||
+                        _selectedLogoPath.contains('mascot_2') ||
+                        _selectedLogoPath.contains('panda2') ||
+                        _selectedLogoPath.contains('hdl_panda_2') ||
+                        _selectedLogoPath.contains('hdl_panda2')) {
+                      final bool isPanda2 = _selectedLogoPath.contains('mascot_2') ||
+                          _selectedLogoPath.contains('panda2') ||
+                          _selectedLogoPath.contains('hdl_panda_2') ||
+                          _selectedLogoPath.contains('hdl_panda2');
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Transform.translate(
+                            offset: isPanda2 ? const Offset(8, 0) : const Offset(0, 0),
+                            child: Stack(
+                              alignment: Alignment.centerLeft,
+                              children: [
+                                Transform.translate(
+                                  offset: Offset.zero,
+                                  child: ImageFiltered(
+                                    imageFilter: ui.ImageFilter.blur(sigmaX: 3.5, sigmaY: 3.5),
+                                    child: ColorFiltered(
+                                      colorFilter: const ColorFilter.mode(Colors.white, BlendMode.srcATop),
+                                      child: Image(
+                                        image: BrandAssetService.getImageProvider(_selectedLogoPath),
+                                        height: 110,
+                                        fit: BoxFit.contain,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                Image(
+                                  image: BrandAssetService.getImageProvider(_selectedLogoPath),
+                                  height: 110,
+                                  fit: BoxFit.contain,
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                        ],
+                      );
+                    } else {
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          SizedBox(
+                            width: timeDateBlockWidth,
+                            child: Image(
+                              image: BrandAssetService.getImageProvider(_selectedLogoPath),
+                              fit: BoxFit.fitWidth,
+                              alignment: Alignment.centerLeft,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                        ],
+                      );
+                    }
+                  },
+                ),
+              ),
+            ),
+          ),
+        ],
+        // Time, Vertical Line Divider, Date & Day Block (Clickable to customize scale & position)
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _showTimeSettingsModal,
+          child: Transform.translate(
+            offset: Offset(_currentTimeOffsetX, _currentTimeOffsetY),
+            child: Transform.scale(
+              scale: _currentTimeScale,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    timeStr,
+                    style: GoogleFonts.outfit(
+                      color: Colors.white,
+                      fontSize: 38,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: -1,
+                      height: 1,
+                      shadows: const [
+                        Shadow(offset: Offset(1, 1), blurRadius: 5, color: Colors.black54),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    width: 1.5,
+                    height: 30,
+                    color: Colors.white.withOpacity(0.8),
+                  ),
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        dateStr,
+                        style: GoogleFonts.outfit(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          height: 1.1,
+                          shadows: const [
+                            Shadow(offset: Offset(1, 1), blurRadius: 4, color: Colors.black54),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        dayStr,
+                        style: GoogleFonts.inter(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          height: 1.1,
+                          shadows: const [
+                            Shadow(offset: Offset(1, 1), blurRadius: 4, color: Colors.black54),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+
+        // Multi-line Geocoded Address (Clickable to customize scale & position)
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _showLocationSettingsModal,
+          child: Transform.translate(
+            offset: Offset(_currentLocationOffsetX, _currentLocationOffsetY),
+            child: Transform.scale(
+              scale: _currentLocationScale,
+              alignment: Alignment.centerLeft,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxTextWidth),
+                child: Text(
+                  _currentLocation.address,
+                  style: GoogleFonts.inter(
+                    color: Colors.white,
+                    fontSize: 12,
+                    height: 1.3,
+                    fontWeight: FontWeight.w400,
+                    shadows: const [
+                      Shadow(offset: Offset(1, 1), blurRadius: 5, color: Colors.black),
+                      Shadow(offset: Offset(-1, -1), blurRadius: 5, color: Colors.black),
+                    ],
+                  ),
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
+

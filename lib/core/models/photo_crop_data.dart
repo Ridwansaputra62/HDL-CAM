@@ -26,6 +26,23 @@ extension PhotoSizeModeExtension on PhotoSizeMode {
   }
 }
 
+enum NoteMode {
+  perRow,  // Catatan Per Baris
+  perPhoto, // Catatan Per Foto
+}
+
+extension NoteModeExtension on NoteMode {
+  String get label {
+    switch (this) {
+      case NoteMode.perRow:
+        return 'collage.note_per_row'.tr();
+      case NoteMode.perPhoto:
+        return 'collage.note_per_photo'.tr();
+    }
+  }
+}
+
+
 class PhotoCropData {
   final double left;   // 0.0 to 1.0 normalized
   final double top;    // 0.0 to 1.0 normalized

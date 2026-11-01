@@ -5,20 +5,28 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:gal/gal.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:haidilao_cam/core/models/photo_crop_data.dart';
-import 'package:haidilao_cam/core/models/watermarked_photo.dart';
-import 'package:haidilao_cam/core/services/collage_service.dart';
-import 'package:haidilao_cam/core/services/theme_service.dart';
-import 'package:haidilao_cam/core/services/watermark_service.dart';
-import 'package:haidilao_cam/screens/camera_screen.dart';
-import 'package:haidilao_cam/screens/gallery_screen.dart';
-import 'package:haidilao_cam/core/theme/app_theme.dart';
-import 'package:image/image.dart' as img;
+import 'package:hdl_cam/core/models/photo_crop_data.dart';
+import 'package:hdl_cam/core/models/watermarked_photo.dart';
+import 'package:hdl_cam/core/services/collage_service.dart';
+import 'package:hdl_cam/core/services/theme_service.dart';
+import 'package:hdl_cam/core/services/watermark_service.dart';
+import 'package:hdl_cam/screens/camera_screen.dart';
+import 'package:hdl_cam/screens/gallery_screen.dart';
+import 'package:hdl_cam/core/theme/app_theme.dart';
 import 'package:easy_localization/easy_localization.dart';
-import 'package:haidilao_cam/core/services/app_settings_service.dart';
-import 'package:haidilao_cam/core/services/locale_service.dart';
+import 'package:hdl_cam/core/services/app_settings_service.dart';
+import 'package:hdl_cam/core/services/locale_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
+import 'package:hdl_cam/core/widgets/custom_logo_dialog.dart';
+import 'package:hdl_cam/core/services/video_watermark_service.dart';
+import 'package:hdl_cam/screens/photo_view_screen.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:hdl_cam/core/widgets/collage_video_tile.dart';
+import 'package:hdl_cam/core/services/brand_asset_service.dart';
+import 'package:hdl_cam/screens/photo_edit_screen.dart';
+import 'package:hdl_cam/screens/video_edit_screen.dart';
+import 'package:hdl_cam/core/widgets/percentage_loading_dialog.dart';
 
 class CollageScreen extends StatefulWidget {
   final List<WatermarkedPhoto> photos;
@@ -43,7 +51,12 @@ class _CollageScreenState extends State<CollageScreen> {
 
   final bool _isRightWrong = false;
   String _selectedTemplateLogo = AppSettingsService.collageLogo;
+  NoteMode _noteMode = NoteMode.perRow;
   final Map<int, String> _rowNotes = {};
+  final Map<String, String> _photoNotes = {};
+  final Map<int, TextAlign> _rowNoteAlignments = {};
+  final Map<String, TextAlign> _photoNoteAlignments = {};
+  final int _expansionKey = 0;
 
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _subtitleController = TextEditingController();
@@ -78,13 +91,14 @@ class _CollageScreenState extends State<CollageScreen> {
   double _descriptionFontSize = 34.0;
 
   bool _showTitle = true;
-  bool _showSubtitle = true;
-  bool _showDescription = true;
+  bool _showSubtitle = false;
+  bool _showDescription = false;
   bool _showHeader = true;
   bool _showFooter = true;
   final double _spacing = 10.0;
 
   bool _isExporting = false;
+  final Map<String, GlobalKey> _videoSlotKeys = {};
   int? _draggingIndex;
   int? _hoveredIndex;
   final GlobalKey _exportKey = GlobalKey();
@@ -93,13 +107,42 @@ class _CollageScreenState extends State<CollageScreen> {
   void initState() {
     super.initState();
     _selectedPhotos = List.from(widget.photos);
+    _selectedTemplate = CollageTemplateType.values.firstWhere(
+      (e) => e.name == AppSettingsService.collageTemplate,
+      orElse: () => CollageTemplateType.col2Vertical,
+    );
+    _photoSizeMode = PhotoSizeMode.values.firstWhere(
+      (e) => e.name == AppSettingsService.collageSizeMode,
+      orElse: () => PhotoSizeMode.fullSize,
+    );
+    _selectedTemplateLogo = AppSettingsService.collageLogo;
+    _noteMode = NoteMode.values.firstWhere(
+      (e) => e.name == AppSettingsService.collageNoteMode,
+      orElse: () => NoteMode.perPhoto,
+    );
+    _showHeader = AppSettingsService.collageShowHeader;
+    _showTitle = AppSettingsService.collageShowTitle;
+    _showSubtitle = AppSettingsService.collageShowSubtitle;
+    _showDescription = AppSettingsService.collageShowDescription;
     _loadUiImages();
   }
 
   Future<void> _loadUiImages() async {
     for (var photo in _selectedPhotos) {
       if (_uiImageCache.containsKey(photo.path)) continue;
-      final file = File(photo.path);
+      String targetPath = photo.path;
+      if (photo.isVideo) {
+        String? tPath = photo.thumbnailPath;
+        if (!File(tPath).existsSync() || tPath == photo.path) {
+          tPath = await VideoWatermarkService.getVideoThumbnail(photo.path);
+        }
+        if (tPath != null && File(tPath).existsSync()) {
+          targetPath = tPath;
+        } else {
+          continue;
+        }
+      }
+      final file = File(targetPath);
       if (!file.existsSync()) continue;
       try {
         final bytes = await file.readAsBytes();
@@ -118,6 +161,10 @@ class _CollageScreenState extends State<CollageScreen> {
 
   @override
   void dispose() {
+    for (final img in _uiImageCache.values) {
+      img.dispose();
+    }
+    _uiImageCache.clear();
     _titleController.dispose();
     _subtitleController.dispose();
     _descriptionController.dispose();
@@ -125,8 +172,156 @@ class _CollageScreenState extends State<CollageScreen> {
   }
 
   /// Generates compiled collage file via direct RepaintBoundary widget capture for 100% exact visual match
-  Future<File?> _generateCollageFile() async {
+  Future<File?> _generateCollageFile({ValueNotifier<double>? progressNotifier}) async {
     if (_selectedPhotos.isEmpty) return null;
+    progressNotifier?.value = 0.10;
+
+    final List<WatermarkedPhoto> videoPhotos = _selectedPhotos.where((p) => p.isVideo).toList();
+    final bool hasVideo = videoPhotos.isNotEmpty;
+
+    if (hasVideo) {
+      _videoSlotKeys.clear();
+      for (final vp in videoPhotos) {
+        _videoSlotKeys[vp.id] = GlobalKey();
+      }
+
+      setState(() {
+        _isExporting = true;
+      });
+
+      try {
+        await Future.delayed(const Duration(milliseconds: 200));
+
+        final RenderRepaintBoundary? boundary =
+            _exportKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+        final RenderBox? rootBox = _exportKey.currentContext?.findRenderObject() as RenderBox?;
+
+        if (boundary != null && rootBox != null) {
+          final Size rootSize = rootBox.size;
+          final double scale = 1080.0 / rootSize.width;
+          const int targetWidth = 1080;
+          final int targetHeight = ((rootSize.height * scale) / 2.0).round() * 2;
+
+          final List<Map<String, dynamic>> videoSlots = [];
+
+          for (final vp in videoPhotos) {
+            final key = _videoSlotKeys[vp.id];
+            final RenderBox? slotBox = key?.currentContext?.findRenderObject() as RenderBox?;
+            if (slotBox != null) {
+              final Offset slotOffset = slotBox.localToGlobal(Offset.zero, ancestor: rootBox);
+              final Size slotSize = slotBox.size;
+
+              final crop = _photoCrops[vp.id] ?? const PhotoCropData();
+              final double cropScale = crop.isDefault ? 1.0 : (1.0 / (crop.right - crop.left).clamp(0.1, 10.0));
+              final double cropOffsetX = crop.isDefault ? 0.0 : (((crop.left + crop.right) / 2.0 - 0.5) * 2.0);
+              final double cropOffsetY = crop.isDefault ? 0.0 : (((crop.top + crop.bottom) / 2.0 - 0.5) * 2.0);
+
+              videoSlots.add({
+                'videoPath': vp.path,
+                'slotX': slotOffset.dx * scale,
+                'slotY': slotOffset.dy * scale,
+                'slotWidth': slotSize.width * scale,
+                'slotHeight': slotSize.height * scale,
+                'cropScale': cropScale,
+                'cropOffsetX': cropOffsetX,
+                'cropOffsetY': cropOffsetY,
+              });
+            }
+          }
+
+          if (videoSlots.isNotEmpty) {
+            final ui.Image capturedImage = await boundary.toImage(pixelRatio: scale);
+
+            // Punch transparent holes in captured image at every video slot
+            final recorder = ui.PictureRecorder();
+            final canvas = Canvas(
+              recorder,
+              Rect.fromLTWH(0, 0, targetWidth.toDouble(), targetHeight.toDouble()),
+            );
+
+            canvas.saveLayer(
+              Rect.fromLTWH(0, 0, targetWidth.toDouble(), targetHeight.toDouble()),
+              Paint(),
+            );
+            canvas.drawImageRect(
+              capturedImage,
+              Rect.fromLTWH(0, 0, capturedImage.width.toDouble(), capturedImage.height.toDouble()),
+              Rect.fromLTWH(0, 0, targetWidth.toDouble(), targetHeight.toDouble()),
+              Paint()..filterQuality = ui.FilterQuality.high,
+            );
+
+            final clearPaint = Paint()..blendMode = BlendMode.clear;
+            for (final slot in videoSlots) {
+              final double sx = (slot['slotX'] as num).toDouble();
+              final double sy = (slot['slotY'] as num).toDouble();
+              final double sw = (slot['slotWidth'] as num).toDouble();
+              final double sh = (slot['slotHeight'] as num).toDouble();
+
+              final rrect = RRect.fromRectAndRadius(
+                Rect.fromLTWH(sx, sy, sw, sh),
+                Radius.circular(6.0 * scale),
+              );
+              canvas.drawRRect(rrect, clearPaint);
+            }
+            canvas.restore();
+
+            final picture = recorder.endRecording();
+            final punchedImage = await picture.toImage(targetWidth, targetHeight);
+            final ByteData? byteData = await punchedImage.toByteData(format: ui.ImageByteFormat.png);
+
+            if (byteData != null) {
+              final tempDir = await getTemporaryDirectory();
+              final overlayFile = File('${tempDir.path}/temp_overlay_${DateTime.now().millisecondsSinceEpoch}.png');
+              await overlayFile.writeAsBytes(byteData.buffer.asUint8List());
+
+              final File? videoResult = await VideoWatermarkService.renderCollageVideo(
+                videoSlots: videoSlots,
+                videoPath: videoSlots.first['videoPath'] as String,
+                overlayPngFile: overlayFile,
+                collageWidth: targetWidth,
+                collageHeight: targetHeight,
+                slotX: (videoSlots.first['slotX'] as num).toDouble(),
+                slotY: (videoSlots.first['slotY'] as num).toDouble(),
+                slotWidth: (videoSlots.first['slotWidth'] as num).toDouble(),
+                slotHeight: (videoSlots.first['slotHeight'] as num).toDouble(),
+                cropScale: (videoSlots.first['cropScale'] as num).toDouble(),
+                cropOffsetX: (videoSlots.first['cropOffsetX'] as num).toDouble(),
+                cropOffsetY: (videoSlots.first['cropOffsetY'] as num).toDouble(),
+                isDarkMode: ThemeService.isDarkMode,
+                onProgress: (p) {
+                  progressNotifier?.value = 0.20 + (p * 0.75);
+                },
+              );
+
+              try {
+                if (overlayFile.existsSync()) await overlayFile.delete();
+              } catch (_) {}
+
+              if (mounted) {
+                setState(() {
+                  _isExporting = false;
+                });
+              }
+              if (videoResult != null) {
+                progressNotifier?.value = 1.0;
+                return videoResult;
+              }
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('Direct video collage capture error: $e');
+      } finally {
+        _videoSlotKeys.clear();
+        if (mounted) {
+          setState(() {
+            _isExporting = false;
+          });
+        }
+      }
+      return null;
+    }
+
     setState(() => _isExporting = true);
 
     final bool isDark = ThemeService.isDarkMode;
@@ -139,28 +334,25 @@ class _CollageScreenState extends State<CollageScreen> {
           _exportKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
 
       if (boundary != null) {
-        final ui.Image capturedImage = await boundary.toImage(pixelRatio: 3.0);
+        // High-definition 2.0x pixel ratio captures ultra-sharp text and images in milliseconds
+        final ui.Image capturedImage = await boundary.toImage(pixelRatio: 2.0);
         final ByteData? byteData = await capturedImage.toByteData(format: ui.ImageByteFormat.png);
 
         if (byteData != null) {
           final Uint8List rawPng = byteData.buffer.asUint8List();
-          final img.Image? decodedCanvas = img.decodePng(rawPng);
-          final Uint8List finalJpgBytes = decodedCanvas != null
-              ? Uint8List.fromList(img.encodeJpg(decodedCanvas, quality: 93))
-              : rawPng;
 
-          final Directory targetDir = await WatermarkService.getHaidilaoCameraDirectory();
+          final Directory targetDir = await WatermarkService.getHdlCameraDirectory();
           final DateTime now = DateTime.now();
-          final String fileName = 'HDL_KOLASE_${DateFormat('yyyyMMdd_HHmm').format(now)}_${now.millisecond}.jpg';
+          final String fileName = 'HDL_CAM_KOLASE_${DateFormat('yyyyMMdd_HHmm').format(now)}_${now.millisecond}.png';
           final String targetPath = p.join(targetDir.path, fileName);
 
           final File savedFile = File(targetPath);
-          await savedFile.writeAsBytes(finalJpgBytes);
+          await savedFile.writeAsBytes(rawPng);
 
           try {
             final hasAccess = await Gal.hasAccess();
             if (!hasAccess) await Gal.requestAccess();
-            await Gal.putImage(savedFile.path, album: 'Haidilao Camera');
+            await Gal.putImage(savedFile.path, album: 'HDL-CAM');
           } catch (galError) {
             debugPrint('Gal save notification error: $galError');
           }
@@ -192,7 +384,9 @@ class _CollageScreenState extends State<CollageScreen> {
       showFooter: _showFooter,
       spacing: _spacing,
       isDarkMode: isDark,
-      rowNotes: _rowNotes.isEmpty ? null : _rowNotes,
+      noteMode: _noteMode,
+      rowNotes: _noteMode == NoteMode.perRow ? (_rowNotes.isEmpty ? null : _rowNotes) : null,
+      photoNotes: _noteMode == NoteMode.perPhoto ? (_photoNotes.isEmpty ? null : _photoNotes) : null,
     );
 
     if (mounted) {
@@ -203,18 +397,10 @@ class _CollageScreenState extends State<CollageScreen> {
 
   /// Button 1: SIMPAN (Save to Gallery)
   Future<void> _exportAndSaveCollage() async {
-    showDialog(
+    final File? resultFile = await PercentageLoadingDialog.show<File>(
       context: context,
-      barrierDismissible: false,
-      builder: (ctx) => const Center(
-        child: CircularProgressIndicator(color: Colors.redAccent),
-      ),
+      task: (progress) => _generateCollageFile(progressNotifier: progress),
     );
-
-    await Future.delayed(const Duration(milliseconds: 300));
-    final File? resultFile = await _generateCollageFile();
-    
-    if (mounted) Navigator.pop(context); // Close loading indicator
 
     if (!mounted) return;
 
@@ -225,7 +411,7 @@ class _CollageScreenState extends State<CollageScreen> {
         SnackBar(
           backgroundColor: AppTheme.primaryRed,
           content: Text(
-            'collage.export_failed'.tr(),
+            'collage.export_failed'.trSafe(),
             style: GoogleFonts.outfit(color: Colors.white),
           ),
         ),
@@ -301,7 +487,7 @@ class _CollageScreenState extends State<CollageScreen> {
                   minScale: 0.7,
                   maxScale: 4.0,
                   clipBehavior: Clip.none,
-                  child: _buildCollageLivePreview(isDark, isPreviewOnly: true),
+                  child: _buildCollageLivePreview(isDark, isPreviewOnly: true, isOffscreenExport: false),
                 ),
               ),
             ),
@@ -316,11 +502,13 @@ class _CollageScreenState extends State<CollageScreen> {
     final file = File(filePath);
     if (!file.existsSync()) return;
 
+    final bool isVideo = filePath.toLowerCase().endsWith('.mp4');
+
     try {
-      final xFile = XFile(filePath, mimeType: 'image/jpeg');
+      final xFile = XFile(filePath, mimeType: isVideo ? 'video/mp4' : 'image/jpeg');
       await Share.shareXFiles(
         [xFile],
-        text: 'Kolase Foto HI CAM 📸',
+        text: isVideo ? 'Video Kolase HDL-CAM 🎬' : 'Kolase Foto HDL-CAM 📸',
       );
     } catch (e) {
       debugPrint('Error with Share.shareXFiles: $e');
@@ -346,20 +534,12 @@ class _CollageScreenState extends State<CollageScreen> {
 
   /// Button 3: BAGIKAN (Share Collage JPG)
   Future<void> _shareCollage() async {
-    showDialog(
+    final file = await PercentageLoadingDialog.show<File>(
       context: context,
-      barrierDismissible: false,
-      builder: (ctx) => const Center(
-        child: CircularProgressIndicator(color: Colors.redAccent),
-      ),
+      task: (progress) => _generateCollageFile(progressNotifier: progress),
     );
-
-    await Future.delayed(const Duration(milliseconds: 300));
-    final file = await _generateCollageFile();
     
-    if (mounted) Navigator.pop(context); // Close loading indicator
-    
-    if (file == null) return;
+    if (file == null || !mounted) return;
     await _shareFileAtPath(file.path);
   }
 
@@ -410,8 +590,15 @@ class _CollageScreenState extends State<CollageScreen> {
                 Navigator.pop(ctx);
                 setState(() {
                   _photoCrops.clear();
-                  
                   _selectedPhotos.clear();
+                  _photoNotes.clear();
+                  _rowNotes.clear();
+                  _noteMode = NoteMode.perRow;
+                  _selectedTemplate = CollageTemplateType.col2Vertical;
+                  _photoSizeMode = PhotoSizeMode.fullSize;
+                  _selectedTemplateLogo = AppSettingsService.collageLogo;
+                  _showSubtitle = false;
+                  _showDescription = false;
                 });
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
@@ -559,7 +746,7 @@ class _CollageScreenState extends State<CollageScreen> {
           actions: [
             Row(
               children: [
-                // Button 1: LIHAT GAMBAR
+                // Button 1: LIHAT GAMBAR / LIHAT VIDEO
                 Expanded(
                   child: OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
@@ -568,16 +755,33 @@ class _CollageScreenState extends State<CollageScreen> {
                       padding: const EdgeInsets.symmetric(vertical: 10),
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                     ),
-                    icon: const Icon(Icons.image_rounded, size: 16),
+                    icon: Icon(
+                      filePath.toLowerCase().endsWith('.mp4') ? Icons.play_circle_fill_rounded : Icons.image_rounded,
+                      size: 16,
+                    ),
                     label: Text(
-                      'collage.view_image'.tr(),
+                      filePath.toLowerCase().endsWith('.mp4') ? 'collage.view_video'.trSafe() : 'collage.view_image'.trSafe(),
                       style: GoogleFonts.outfit(fontWeight: FontWeight.bold, fontSize: 11),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
                     onPressed: () {
                       Navigator.pop(ctx);
-                      _showSavedImageFullView(filePath);
+                      if (filePath.toLowerCase().endsWith('.mp4')) {
+                        final now = DateTime.now();
+                        _showFullScreenImagePreview(
+                          WatermarkedPhoto(
+                            id: filePath,
+                            path: filePath,
+                            dateTaken: now,
+                            locationText: 'Collage Video',
+                            branchName: 'HDL-CAM',
+                            fileSize: File(filePath).existsSync() ? File(filePath).lengthSync() : 0,
+                          ),
+                        );
+                      } else {
+                        _showSavedImageFullView(filePath);
+                      }
                     },
                   ),
                 ),
@@ -595,7 +799,7 @@ class _CollageScreenState extends State<CollageScreen> {
                     ),
                     icon: const Icon(Icons.arrow_back_rounded, size: 16),
                     label: Text(
-                      'collage.to_gallery'.tr(),
+                      'collage.to_gallery'.trSafe(),
                       style: GoogleFonts.outfit(fontWeight: FontWeight.bold, fontSize: 11, color: Colors.white),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -772,13 +976,6 @@ Widget build(BuildContext context) {
           'collage.title'.tr().toUpperCase(),
           style: GoogleFonts.outfit(fontWeight: FontWeight.bold),
         ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.settings),
-            onPressed: _showRestoreTextDialog,
-            tooltip: 'collage.tooltip_settings'.tr(),
-          ),
-        ],
       ),
       body: Stack(
         children: [
@@ -790,7 +987,7 @@ Widget build(BuildContext context) {
               color: Colors.transparent,
               child: RepaintBoundary(
                 key: _exportKey,
-                child: _buildCollageLivePreview(isDark, isPreviewOnly: true),
+                child: _buildCollageLivePreview(isDark, isPreviewOnly: true, isOffscreenExport: true),
               ),
             ),
           ),
@@ -798,12 +995,38 @@ Widget build(BuildContext context) {
           // Main Editor View
           Column(
             children: [
-              // 1. Column Selector (1-6 Kolom)
-              _buildColumnSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
-              // 2. Photo Size Mode Selector Row (Full Size vs Kotak 1:1)
-              _buildSizeModeSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
-              // 3. Logo Style Selector Row
-              _buildLogoSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
+              Theme(
+                data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  key: ValueKey('collage_settings_expansion_$_expansionKey'),
+                  initiallyExpanded: true,
+                  backgroundColor: surfaceColor,
+                  collapsedBackgroundColor: surfaceColor,
+                  iconColor: goldColor,
+                  collapsedIconColor: textSecondary,
+                  tilePadding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 0),
+                  childrenPadding: EdgeInsets.zero,
+                  title: Row(
+                    children: [
+                      Icon(Icons.tune_rounded, size: 18, color: goldColor),
+                      const SizedBox(width: 8),
+                      Text('collage.settings'.tr(), style: GoogleFonts.outfit(fontWeight: FontWeight.bold, fontSize: 13, color: goldColor)),
+                    ],
+                  ),
+                  children: [
+                    // 1. Column Selector (1-6 Kolom)
+                    _buildColumnSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
+                    // 2. Photo Size Mode Selector Row (Full Size vs Kotak 1:1)
+                    _buildSizeModeSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
+                    // 3. Logo Style Selector Row
+                    _buildLogoSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
+                    // 4. Note Mode Selector Row (Per Baris vs Per Foto)
+                    _buildNoteModeSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
+                    // 5. Header Control Row (Header, Judul, Sub Judul, Deskripsi)
+                    _buildHeaderSelectorRow(surfaceColor, cardColor, textSecondary, goldColor),
+                  ],
+                ),
+              ),
 
               // 3. Live Canvas Interactive Preview (Adapts to Light / Dark Mode, Pinch-to-Zoom Enabled)
               Expanded(
@@ -933,7 +1156,7 @@ Widget build(BuildContext context) {
                 ? [const Color(0xFFD32F2F).withOpacity(0.5), const Color(0xFF9A0000).withOpacity(0.5)]
                 : [
                     const Color(0xFFEF5350), // Vibrant top highlight
-                    const Color(0xFFD32F2F), // Haidilao Red body
+                    const Color(0xFFD32F2F), // HDL Red body
                     const Color(0xFFB71C1C), // Deep crimson bottom
                   ],
           ),
@@ -1037,6 +1260,7 @@ Widget build(BuildContext context) {
                         setState(() {
                           _selectedTemplate = template;
                         });
+                        AppSettingsService.setCollageTemplate(template.name);
                       },
                       borderRadius: BorderRadius.circular(8),
                       child: AnimatedContainer(
@@ -1109,20 +1333,49 @@ Widget build(BuildContext context) {
           Expanded(
             child: Row(
               children: [
-                {'path': '', 'name': '', 'icon': Icons.block_rounded},
-                {'path': 'assets/images/hi_logo.png', 'name': 'Hi', 'icon': Icons.sentiment_satisfied_alt_rounded},
-                {'path': 'assets/images/haidilao_panda.png', 'name': 'collage.panda_1'.trSafe(), 'icon': Icons.pets_rounded},
-                {'path': 'assets/images/haidilao_panda2.png', 'name': 'collage.panda_2'.trSafe(), 'icon': Icons.camera_alt_rounded},
+                if (BrandAssetService.isActivated) ...[
+                  {'path': '', 'name': '', 'icon': Icons.block_rounded},
+                  {'path': BrandAssetService.activeWatermarkLogo, 'name': 'collage.logo_standard'.trSafe(), 'icon': Icons.verified_rounded},
+                  {'path': BrandAssetService.activeHiLogo, 'name': 'collage.logo_hi'.trSafe(), 'icon': Icons.sentiment_satisfied_alt_rounded},
+                  {'path': BrandAssetService.activeCollageLogo, 'name': 'collage.panda_1'.trSafe(), 'icon': Icons.pets_rounded},
+                  {'path': BrandAssetService.activeTemplateLogo, 'name': 'collage.panda_2'.trSafe(), 'icon': Icons.camera_alt_rounded},
+                  {'path': 'custom', 'name': 'collage.logo_custom'.trSafe(), 'icon': Icons.tune_rounded},
+                ] else ...[
+                  {'path': BrandAssetService.activeHiLogo, 'name': 'collage.logo_hi'.trSafe(), 'icon': Icons.sentiment_satisfied_alt_rounded},
+                  {'path': BrandAssetService.activeTemplateLogo, 'name': 'collage.panda_2'.trSafe(), 'icon': Icons.camera_alt_rounded},
+                ],
               ].map((logo) {
-                final isSelected = _selectedTemplateLogo == logo['path'];
+                final bool isCustomLogo = _selectedTemplateLogo == 'custom';
+                final bool isSelected = _selectedTemplateLogo.isEmpty
+                    ? (logo['path'] as String).isEmpty
+                    : (logo['path'] == 'custom'
+                        ? isCustomLogo
+                        : (!isCustomLogo && (
+                            _selectedTemplateLogo == logo['path'] ||
+                            (logo['path'] == BrandAssetService.activeCollageLogo && (_selectedTemplateLogo == AppSettingsService.panda1Logo || _selectedTemplateLogo == 'assets/images/hdl_panda.png')) ||
+                            (logo['path'] == BrandAssetService.activeTemplateLogo && (_selectedTemplateLogo == AppSettingsService.panda2Logo || _selectedTemplateLogo == 'assets/images/hdl_panda2.png')) ||
+                            (logo['path'] == BrandAssetService.activeWatermarkLogo && (_selectedTemplateLogo == AppSettingsService.defaultWatermarkLogo || _selectedTemplateLogo == 'assets/images/hdl_logo_1.png')) ||
+                            (logo['path'] == BrandAssetService.activeHiLogo && (_selectedTemplateLogo == 'assets/images/default_logo1.png' || _selectedTemplateLogo == 'assets/images/hdl_logo_2.png'))
+                          )));
+
                 return Expanded(
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
                     child: InkWell(
                       onTap: () {
-                        final String newLogo = logo['path'] as String;
-                        setState(() => _selectedTemplateLogo = newLogo);
-                        AppSettingsService.setCollageLogo(newLogo);
+                        final String logoPath = logo['path'] as String;
+                        if (logoPath == 'custom') {
+                          CustomLogoDialog.show(
+                            context,
+                            onLogoUpdated: () {
+                              setState(() => _selectedTemplateLogo = 'custom');
+                              AppSettingsService.setCollageLogo('custom');
+                            },
+                          );
+                        } else {
+                          setState(() => _selectedTemplateLogo = logoPath);
+                          AppSettingsService.setCollageLogo(logoPath);
+                        }
                       },
                       borderRadius: BorderRadius.circular(8),
                       child: Container(
@@ -1204,6 +1457,7 @@ Widget build(BuildContext context) {
                         setState(() {
                           _photoSizeMode = mode;
                         });
+                        AppSettingsService.setCollageSizeMode(mode.name);
                       },
                       borderRadius: BorderRadius.circular(8),
                       child: Container(
@@ -1248,9 +1502,335 @@ Widget build(BuildContext context) {
     );
   }
 
-  /// Live preview widget matching active Dark or Light Theme
+  /// Note Mode selector row (Per Baris vs Per Foto)
+  Widget _buildNoteModeSelectorRow(
+      Color surfaceColor, Color cardColor, Color textSecondary, Color goldColor) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
+      color: surfaceColor,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 118,
+            child: Row(
+              children: [
+                Icon(Icons.notes_rounded, size: 16, color: goldColor),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'collage.note_mode_label'.tr(),
+                    style: GoogleFonts.outfit(color: textSecondary, fontSize: 12, fontWeight: FontWeight.bold),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Row(
+              children: NoteMode.values.map((mode) {
+                final isSelected = _noteMode == mode;
+                return Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: InkWell(
+                      onTap: () {
+                        setState(() {
+                          _noteMode = mode;
+                        });
+                        AppSettingsService.setCollageNoteMode(mode.name);
+                      },
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        decoration: BoxDecoration(
+                          color: isSelected ? AppTheme.primaryRed : cardColor,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isSelected ? AppTheme.primaryRed : AppTheme.getBorderColor(context),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              mode == NoteMode.perRow
+                                  ? Icons.table_rows_rounded
+                                  : Icons.photo_library_outlined,
+                              size: 14,
+                              color: isSelected ? Colors.white : goldColor,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              mode.label,
+                              style: GoogleFonts.outfit(
+                                color: isSelected ? Colors.white : textSecondary,
+                                fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
-  Widget _buildCollageLivePreview(bool isDark, {bool isPreviewOnly = false}) {
+  Widget _buildHeaderSelectorRow(
+      Color surfaceColor, Color cardColor, Color textSecondary, Color goldColor) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
+      color: surfaceColor,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 118,
+            child: Row(
+              children: [
+                Icon(Icons.view_headline_rounded, size: 16, color: goldColor),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Header',
+                    style: GoogleFonts.outfit(
+                        color: textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              child: Row(
+                children: [
+                  _buildHeaderToggleChip(
+                    label: 'Header',
+                    isActive: _showHeader,
+                    icon: Icons.power_settings_new_rounded,
+                    onTap: () {
+                      setState(() => _showHeader = !_showHeader);
+                      AppSettingsService.setCollageShowHeader(_showHeader);
+                    },
+                    cardColor: cardColor,
+                    activeColor: AppTheme.primaryRed,
+                    textColor: Colors.white,
+                  ),
+                  const SizedBox(width: 6),
+                  Opacity(
+                    opacity: _showHeader ? 1.0 : 0.35,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildHeaderToggleChip(
+                          label: 'collage.show_title'.trSafe(),
+                          isActive: _showHeader && _showTitle,
+                          icon: Icons.title_rounded,
+                          onTap: _showHeader
+                              ? () {
+                                  setState(() => _showTitle = !_showTitle);
+                                  AppSettingsService.setCollageShowTitle(_showTitle);
+                                }
+                              : null,
+                          cardColor: cardColor,
+                          activeColor: goldColor,
+                          textColor: ThemeService.isDarkMode ? Colors.black : Colors.black87,
+                        ),
+                        const SizedBox(width: 6),
+                        _buildHeaderToggleChip(
+                          label: 'collage.show_subtitle'.trSafe(),
+                          isActive: _showHeader && _showSubtitle,
+                          icon: Icons.subtitles_rounded,
+                          onTap: _showHeader
+                              ? () {
+                                  setState(() => _showSubtitle = !_showSubtitle);
+                                  AppSettingsService.setCollageShowSubtitle(_showSubtitle);
+                                }
+                              : null,
+                          cardColor: cardColor,
+                          activeColor: goldColor,
+                          textColor: ThemeService.isDarkMode ? Colors.black : Colors.black87,
+                        ),
+                        const SizedBox(width: 6),
+                        _buildHeaderToggleChip(
+                          label: 'collage.show_description'.trSafe(),
+                          isActive: _showHeader && _showDescription,
+                          icon: Icons.description_rounded,
+                          onTap: _showHeader
+                              ? () {
+                                  setState(() => _showDescription = !_showDescription);
+                                  AppSettingsService.setCollageShowDescription(_showDescription);
+                                }
+                              : null,
+                          cardColor: cardColor,
+                          activeColor: goldColor,
+                          textColor: ThemeService.isDarkMode ? Colors.black : Colors.black87,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeaderToggleChip({
+    required String label,
+    required bool isActive,
+    required IconData icon,
+    required VoidCallback? onTap,
+    required Color cardColor,
+    required Color activeColor,
+    required Color textColor,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: isActive ? activeColor : cardColor,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: isActive ? activeColor : AppTheme.getBorderColor(context),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13,
+              color: isActive ? textColor : AppTheme.getTextSecondary(context),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: GoogleFonts.outfit(
+                color: isActive ? textColor : AppTheme.getTextSecondary(context),
+                fontWeight: isActive ? FontWeight.bold : FontWeight.w500,
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAlignSelector({
+    required TextAlign currentAlign,
+    required ValueChanged<TextAlign> onAlignChanged,
+    required bool isDark,
+    required Color goldColor,
+  }) {
+    return Row(
+      children: [
+        Text(
+          'collage.align_label'.trSafe(),
+          style: GoogleFonts.outfit(
+            fontSize: 12,
+            fontWeight: FontWeight.bold,
+            color: isDark ? Colors.white70 : Colors.black54,
+          ),
+        ),
+        const Spacer(),
+        InkWell(
+          onTap: () => onAlignChanged(TextAlign.left),
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: currentAlign == TextAlign.left
+                  ? (isDark ? goldColor : AppTheme.primaryRed)
+                  : (isDark ? Colors.white10 : Colors.black12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.format_align_left_rounded,
+                  size: 14,
+                  color: currentAlign == TextAlign.left
+                      ? (isDark ? Colors.black : Colors.white)
+                      : (isDark ? Colors.white70 : Colors.black54),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  'collage.align_left'.trSafe(),
+                  style: GoogleFonts.outfit(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: currentAlign == TextAlign.left
+                        ? (isDark ? Colors.black : Colors.white)
+                        : (isDark ? Colors.white70 : Colors.black54),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        InkWell(
+          onTap: () => onAlignChanged(TextAlign.center),
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: currentAlign == TextAlign.center
+                  ? (isDark ? goldColor : AppTheme.primaryRed)
+                  : (isDark ? Colors.white10 : Colors.black12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.format_align_center_rounded,
+                  size: 14,
+                  color: currentAlign == TextAlign.center
+                      ? (isDark ? Colors.black : Colors.white)
+                      : (isDark ? Colors.white70 : Colors.black54),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  'collage.align_center'.trSafe(),
+                  style: GoogleFonts.outfit(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: currentAlign == TextAlign.center
+                        ? (isDark ? Colors.black : Colors.white)
+                        : (isDark ? Colors.white70 : Colors.black54),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Live preview widget matching active Dark or Light Theme
+  Widget _buildCollageLivePreview(bool isDark, {bool isPreviewOnly = false, bool isOffscreenExport = false, bool hideVideoBadges = false}) {
     final Color canvasBg = isDark ? const Color(0xFF141414) : const Color(0xFFF5F5F7);
     final Color borderColor = isDark ? AppTheme.primaryRed : const Color(0xFFD1D1D6);
 
@@ -1262,19 +1842,23 @@ Widget build(BuildContext context) {
     return Container(
       width: containerW,
       decoration: BoxDecoration(
-        color: canvasBg,
+        color: (isOffscreenExport && _selectedPhotos.any((p) => p.isVideo)) ? Colors.transparent : canvasBg,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: isDark ? Colors.white12 : Colors.black12,
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(isDark ? 0.5 : 0.15),
-            blurRadius: 20,
-            spreadRadius: 4,
-          ),
-        ],
+        border: (isOffscreenExport && _selectedPhotos.any((p) => p.isVideo))
+            ? null
+            : Border.all(
+                color: isDark ? Colors.white12 : Colors.black12,
+                width: 1,
+              ),
+        boxShadow: (isOffscreenExport && _selectedPhotos.any((p) => p.isVideo))
+            ? []
+            : [
+                BoxShadow(
+                  color: Colors.black.withOpacity(isDark ? 0.5 : 0.15),
+                  blurRadius: 20,
+                  spreadRadius: 4,
+                ),
+              ],
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1289,7 +1873,7 @@ Widget build(BuildContext context) {
           // Content Body Preview (Drag & Drop Photos)
           Padding(
             padding: EdgeInsets.symmetric(horizontal: 4.0, vertical: _spacing),
-            child: _buildTemplateBodyPreview(borderColor, isDark, isPreviewOnly: isPreviewOnly),
+            child: _buildTemplateBodyPreview(borderColor, isDark, isPreviewOnly: isPreviewOnly, isOffscreenExport: isOffscreenExport, hideVideoBadges: hideVideoBadges),
           ),
 
           // Footer Preview Banner (Theme Adaptive)
@@ -1307,7 +1891,7 @@ Widget build(BuildContext context) {
                 ),
               ),
               child: Text(
-                'HAIDILAO HOTPOT OFFICIAL CAMERA DOCUMENTATION SYSTEM',
+                'HDL-CAM OFFICIAL CAMERA DOCUMENTATION SYSTEM',
                 style: GoogleFonts.outfit(
                   color: isDark ? Colors.white60 : const Color(0xFF555555),
                   fontSize: 10,
@@ -1364,6 +1948,7 @@ Widget build(BuildContext context) {
                     onChanged: (val) {
                       setModalState(() => _showTitle = val);
                       setState(() => _showTitle = val);
+                      AppSettingsService.setCollageShowTitle(val);
                     },
                   ),
                   SwitchListTile(
@@ -1373,6 +1958,7 @@ Widget build(BuildContext context) {
                     onChanged: (val) {
                       setModalState(() => _showSubtitle = val);
                       setState(() => _showSubtitle = val);
+                      AppSettingsService.setCollageShowSubtitle(val);
                     },
                   ),
                   SwitchListTile(
@@ -1382,6 +1968,7 @@ Widget build(BuildContext context) {
                     onChanged: (val) {
                       setModalState(() => _showDescription = val);
                       setState(() => _showDescription = val);
+                      AppSettingsService.setCollageShowDescription(val);
                     },
                   ),
                 ],
@@ -1435,146 +2022,164 @@ Widget build(BuildContext context) {
             if (!isPreviewOnly) _showRestoreTextDialog();
           }
         },
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: _selectedTemplateLogo.isEmpty ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+        child: Builder(
+          builder: (context) {
+            final bool isCustomLogo = _selectedTemplateLogo == 'custom';
+            final String customLogoPath = AppSettingsService.customLogoPath;
+            final bool hasCustomLogoFile = isCustomLogo &&
+                customLogoPath.isNotEmpty &&
+                File(customLogoPath).existsSync();
+            final bool showHeaderLogo = _selectedTemplateLogo.isNotEmpty && (!isCustomLogo || hasCustomLogoFile);
+
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                if (_showTitle)
-                  GestureDetector(
-                    onTap: () => _showEditSingleTextDialog(
-                      title: 'collage.show_title'.tr(),
-                      controller: _titleController,
-                      fontSize: _titleFontSize,
-                      minFontSize: 30.0,
-                      maxFontSize: 140.0,
-                      onFontSizeChanged: (val) => setState(() => _titleFontSize = val),
-                      isVisible: _showTitle,
-                      onVisibilityChanged: (val) => setState(() => _showTitle = val),
-                    ),
-                    child: Text(
-                      _getDisplayTitle(),
-                      textAlign: TextAlign.left,
-                      style: GoogleFonts.outfit(
-                        color: titleColor,
-                        fontSize: _titleFontSize * scale,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 1.2 * scale,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: !showHeaderLogo ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+                    children: [
+                      if (_showTitle)
+                        GestureDetector(
+                          onTap: () => _showEditSingleTextDialog(
+                            title: 'collage.show_title'.tr(),
+                            controller: _titleController,
+                            fontSize: _titleFontSize,
+                            minFontSize: 30.0,
+                            maxFontSize: 140.0,
+                            onFontSizeChanged: (val) => setState(() => _titleFontSize = val),
+                            isVisible: _showTitle,
+                            onVisibilityChanged: (val) {
+                              setState(() => _showTitle = val);
+                              AppSettingsService.setCollageShowTitle(val);
+                            },
+                          ),
+                          child: Text(
+                            _getDisplayTitle(),
+                            textAlign: TextAlign.left,
+                            style: GoogleFonts.outfit(
+                              color: titleColor,
+                              fontSize: _titleFontSize * scale,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 1.2 * scale,
+                            ),
+                          ),
+                        ),
+                      if (_showSubtitle) ...[
+                        if (_showTitle) const SizedBox(height: 4.0),
+                        GestureDetector(
+                          onTap: () => _showEditSingleTextDialog(
+                            title: 'collage.show_subtitle'.tr(),
+                            controller: _subtitleController,
+                            fontSize: _subtitleFontSize,
+                            minFontSize: 20.0,
+                            maxFontSize: 90.0,
+                            onFontSizeChanged: (val) => setState(() => _subtitleFontSize = val),
+                            isVisible: _showSubtitle,
+                            onVisibilityChanged: (val) {
+                              setState(() => _showSubtitle = val);
+                              AppSettingsService.setCollageShowSubtitle(val);
+                            },
+                          ),
+                          child: Text(
+                            _getDisplaySubtitle(),
+                            textAlign: !showHeaderLogo ? TextAlign.center : TextAlign.left,
+                            style: GoogleFonts.outfit(
+                              color: subtitleColor,
+                              fontSize: _subtitleFontSize * scale,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 1.0 * scale,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (_showDescription) ...[
+                        if (_showTitle || _showSubtitle) const SizedBox(height: 4.0),
+                        GestureDetector(
+                          onTap: () => _showEditSingleTextDialog(
+                            title: 'collage.show_description'.tr(),
+                            controller: _descriptionController,
+                            fontSize: _descriptionFontSize,
+                            minFontSize: 16.0,
+                            maxFontSize: 60.0,
+                            isMultiline: true,
+                            onFontSizeChanged: (val) => setState(() => _descriptionFontSize = val),
+                            isVisible: _showDescription,
+                            onVisibilityChanged: (val) {
+                              setState(() => _showDescription = val);
+                              AppSettingsService.setCollageShowDescription(val);
+                            },
+                          ),
+                          child: Text(
+                            _getDisplayDescription(),
+                            textAlign: !showHeaderLogo ? TextAlign.center : TextAlign.left,
+                            style: GoogleFonts.inter(
+                              color: descriptionColor,
+                              fontSize: _descriptionFontSize * scale,
+                              fontWeight: FontWeight.w800,
+                              height: 1.25,
+                              letterSpacing: 0.8 * scale,
+                            ),
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8.0),
+                      Text(
+                        '📅 ${LocaleService.fullDate(DateTime.now())}',
+                        style: GoogleFonts.inter(
+                          color: subtitleColor,
+                          fontSize: 28.0 * scale,
+                          fontWeight: FontWeight.w900,
+                        ),
+                        textAlign: !showHeaderLogo ? TextAlign.center : TextAlign.left,
                       ),
-                    ),
+                      Text(
+                        '📷 ${'collage.total_photos'.tr(namedArgs: {'count': '${_selectedPhotos.length}'})}',
+                        style: GoogleFonts.inter(
+                          color: subtitleColor,
+                          fontSize: 28.0 * scale,
+                          fontWeight: FontWeight.w900,
+                        ),
+                        textAlign: !showHeaderLogo ? TextAlign.center : TextAlign.left,
+                      ),
+                    ],
                   ),
-                if (_showSubtitle) ...[
-                  if (_showTitle) const SizedBox(height: 4.0),
-                  GestureDetector(
-                    onTap: () => _showEditSingleTextDialog(
-                      title: 'collage.show_subtitle'.tr(),
-                      controller: _subtitleController,
-                      fontSize: _subtitleFontSize,
-                      minFontSize: 20.0,
-                      maxFontSize: 90.0,
-                      onFontSizeChanged: (val) => setState(() => _subtitleFontSize = val),
-                      isVisible: _showSubtitle,
-                      onVisibilityChanged: (val) => setState(() => _showSubtitle = val),
-                    ),
-                    child: Text(
-                      _getDisplaySubtitle(),
-                      textAlign: _selectedTemplateLogo.isEmpty ? TextAlign.center : TextAlign.left,
-                      style: GoogleFonts.outfit(
-                        color: subtitleColor,
-                        fontSize: _subtitleFontSize * scale,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 1.0 * scale,
+                ),
+                
+                if (showHeaderLogo) ...[
+                  const SizedBox(width: 16),
+                  SizedBox(
+                    width: 380.0 * scale,
+                    height: 410.0 * scale,
+                    child: Transform.translate(
+                      offset: isCustomLogo
+                          ? Offset(AppSettingsService.customLogoOffsetX * scale, AppSettingsService.customLogoOffsetY * scale)
+                          : Offset.zero,
+                      child: Transform.scale(
+                        scale: isCustomLogo ? AppSettingsService.customLogoScale : 1.0,
+                        child: isCustomLogo
+                            ? Image.file(
+                                File(customLogoPath),
+                                fit: BoxFit.contain,
+                              )
+                            : Image(
+                                image: BrandAssetService.getImageProvider(_selectedTemplateLogo),
+                                fit: BoxFit.contain,
+                              ),
                       ),
                     ),
                   ),
                 ],
-                if (_showDescription) ...[
-                  if (_showTitle || _showSubtitle) const SizedBox(height: 4.0),
-                  GestureDetector(
-                    onTap: () => _showEditSingleTextDialog(
-                      title: 'collage.show_description'.tr(),
-                      controller: _descriptionController,
-                      fontSize: _descriptionFontSize,
-                      minFontSize: 16.0,
-                      maxFontSize: 60.0,
-                      isMultiline: true,
-                      onFontSizeChanged: (val) => setState(() => _descriptionFontSize = val),
-                      isVisible: _showDescription,
-                      onVisibilityChanged: (val) => setState(() => _showDescription = val),
-                    ),
-                    child: Text(
-                      _getDisplayDescription(),
-                      textAlign: _selectedTemplateLogo.isEmpty ? TextAlign.center : TextAlign.left,
-                      style: GoogleFonts.inter(
-                        color: descriptionColor,
-                        fontSize: _descriptionFontSize * scale,
-                        fontWeight: FontWeight.w800,
-                        height: 1.25,
-                        letterSpacing: 0.8 * scale,
-                      ),
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 8.0),
-                Text(
-                  '📅 ${LocaleService.fullDate(DateTime.now())}',
-                  style: GoogleFonts.inter(
-                    color: subtitleColor,
-                    fontSize: 28.0 * scale,
-                    fontWeight: FontWeight.w900,
-                  ),
-                  textAlign: _selectedTemplateLogo.isEmpty ? TextAlign.center : TextAlign.left,
-                ),
-                Text(
-                  '📷 ${'collage.total_photos'.tr(namedArgs: {'count': '${_selectedPhotos.length}'})}',
-                  style: GoogleFonts.inter(
-                    color: subtitleColor,
-                    fontSize: 28.0 * scale,
-                    fontWeight: FontWeight.w900,
-                  ),
-                  textAlign: _selectedTemplateLogo.isEmpty ? TextAlign.center : TextAlign.left,
-                ),
               ],
-            ),
-          ),
-          
-          if (_selectedTemplateLogo.isNotEmpty) ...[
-            const SizedBox(width: 16),
-            SizedBox(
-              width: 380.0 * scale,
-              height: 410.0 * scale,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  ImageFiltered(
-                    imageFilter: ui.ImageFilter.blur(sigmaX: 3, sigmaY: 3),
-                    child: ColorFiltered(
-                      colorFilter: const ColorFilter.mode(Colors.white, BlendMode.srcATop),
-                      child: Image.asset(
-                        _selectedTemplateLogo,
-                        fit: BoxFit.contain,
-                      ),
-                    ),
-                  ),
-                  Image.asset(
-                    _selectedTemplateLogo,
-                    fit: BoxFit.contain,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ],
-      ),
+            );
+          },
+        ),
       ),
     );
   }
 
-  Widget _buildTemplateBodyPreview(Color borderColor, bool isDark, {bool isPreviewOnly = false}) {
+  Widget _buildTemplateBodyPreview(Color borderColor, bool isDark, {bool isPreviewOnly = false, bool isOffscreenExport = false, bool hideVideoBadges = false}) {
     final int crossAxisCount = _selectedTemplate.crossAxisCount;
 
     final int totalItems = _selectedPhotos.length;
@@ -1605,7 +2210,16 @@ Widget build(BuildContext context) {
                   return Expanded(
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 2.0),
-                      child: _buildDraggablePhotoTile(globalIndex, borderColor, isDark, isPreviewOnly: isPreviewOnly),
+                      child: _noteMode == NoteMode.perPhoto
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _buildDraggablePhotoTile(globalIndex, borderColor, isDark, isPreviewOnly: isPreviewOnly, isOffscreenExport: isOffscreenExport, hideVideoBadges: hideVideoBadges),
+                                _buildPhotoNoteUI(globalIndex, isDark, isPreviewOnly: isPreviewOnly),
+                              ],
+                            )
+                          : _buildDraggablePhotoTile(globalIndex, borderColor, isDark, isPreviewOnly: isPreviewOnly, isOffscreenExport: isOffscreenExport, hideVideoBadges: hideVideoBadges),
                     ),
                   );
                 } else if (globalIndex == totalItems && !isPreviewOnly) {
@@ -1620,7 +2234,7 @@ Widget build(BuildContext context) {
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 2.0),
                       child: AspectRatio(
-                        aspectRatio: _photoSizeMode == PhotoSizeMode.square ? 1.0 : (3.0 / 5.0),
+                        aspectRatio: _photoSizeMode == PhotoSizeMode.square ? 1.0 : (3.0 / 4.0),
                         child: Container(
                           decoration: BoxDecoration(
                             color: isDark ? Colors.white.withOpacity(0.03) : Colors.black.withOpacity(0.02),
@@ -1638,14 +2252,15 @@ Widget build(BuildContext context) {
                 }
               }),
             ),
-            const SizedBox(height: 4.0),
-            // Row Note Section
-            if (!isPreviewOnly && !hasNote)
-              GestureDetector(
-                onTap: () => _showEditRowNoteDialog(rowIndex),
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 10),
+            if (_noteMode == NoteMode.perRow) ...[
+              const SizedBox(height: 4.0),
+              // Row Note Section
+              if (!isPreviewOnly && !hasNote)
+                GestureDetector(
+                  onTap: () => _showEditRowNoteDialog(rowIndex),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 10),
                   margin: const EdgeInsets.only(bottom: 4),
                   decoration: BoxDecoration(
                     color: isDark ? Colors.white.withOpacity(0.04) : Colors.black.withOpacity(0.03),
@@ -1673,58 +2288,40 @@ Widget build(BuildContext context) {
                 ),
               )
             else if (hasNote)
-              Container(
-                width: double.infinity,
-                margin: const EdgeInsets.only(bottom: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: cardBg,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: GestureDetector(
-                        onTap: isPreviewOnly ? null : () => _showEditRowNoteDialog(rowIndex),
-                        child: Text(
-                          rowNote.trim(),
-                          style: GoogleFonts.inter(
-                            fontSize: 12.0,
-                            fontWeight: FontWeight.bold,
-                            color: textColor,
-                            height: 1.3,
-                          ),
-                          textAlign: TextAlign.center,
-                          maxLines: 4,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
+              GestureDetector(
+                onTap: isPreviewOnly ? null : () => _showEditRowNoteDialog(rowIndex),
+                child: Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: cardBg,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: isDark ? Colors.white10 : Colors.black12,
                     ),
-                    if (!isPreviewOnly) ...[
-                      const SizedBox(width: 6),
-                      IconButton(
-                        icon: const Icon(Icons.edit_outlined, size: 15),
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(),
-                        color: goldColor,
-                        onPressed: () => _showEditRowNoteDialog(rowIndex),
-                      ),
-                      const SizedBox(width: 6),
-                      IconButton(
-                        icon: const Icon(Icons.close_rounded, size: 15),
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(),
-                        color: Colors.redAccent,
-                        onPressed: () => setState(() => _rowNotes.remove(rowIndex)),
-                      ),
-                    ],
-                  ],
+                  ),
+                  child: Text(
+                    rowNote.trim(),
+                    style: GoogleFonts.inter(
+                      fontSize: 12.0,
+                      fontWeight: FontWeight.bold,
+                      color: textColor,
+                      height: 1.3,
+                    ),
+                    textAlign: _rowNoteAlignments[rowIndex] ?? TextAlign.center,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               )
             else
               const SizedBox(height: 2.0),
+          ] else ...[
+            const SizedBox(height: 4.0),
           ],
-        );
+        ],
+      );
       }),
     );
   }
@@ -1733,6 +2330,7 @@ Widget build(BuildContext context) {
   void _showEditRowNoteDialog(int rowIndex) {
     final String currentNote = _rowNotes[rowIndex] ?? '';
     final controller = TextEditingController(text: currentNote);
+    TextAlign selectedAlign = _rowNoteAlignments[rowIndex] ?? TextAlign.center;
 
     showDialog(
       context: context,
@@ -1740,102 +2338,333 @@ Widget build(BuildContext context) {
         final isDark = ThemeService.isDarkMode;
         final goldColor = AppTheme.getGoldColor(ctx);
 
-        return AlertDialog(
-          backgroundColor: isDark ? const Color(0xFF1E1E22) : Colors.white,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Row(
-            children: [
-              Icon(
-                Icons.mode_comment_outlined,
-                color: isDark ? const Color(0xFFE2C474) : AppTheme.primaryRed,
+        return StatefulBuilder(
+          builder: (dialogCtx, setDialogState) {
+            return AlertDialog(
+              backgroundColor: isDark ? const Color(0xFF1E1E22) : Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              title: Row(
+                children: [
+                  Icon(
+                    Icons.mode_comment_outlined,
+                    color: isDark ? const Color(0xFFE2C474) : AppTheme.primaryRed,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'collage.note_title'.tr(namedArgs: {'n': '${rowIndex + 1}'}),
+                      style: GoogleFonts.outfit(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 18,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 10),
-              Text(
-                'collage.note_title'.tr(namedArgs: {'n': '${rowIndex + 1}'}),
-                style: GoogleFonts.outfit(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 18,
-                  color: isDark ? Colors.white : Colors.black87,
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'collage.note_desc'.tr(namedArgs: {'n': '${rowIndex + 1}'}),
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        color: isDark ? Colors.white70 : Colors.black54,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: controller,
+                      maxLines: 3,
+                      autofocus: true,
+                      style: TextStyle(color: isDark ? Colors.white : Colors.black),
+                      decoration: InputDecoration(
+                        filled: true,
+                        fillColor: isDark ? const Color(0xFF2A2A30) : const Color(0xFFF4F4F6),
+                        hintText: 'collage.note_hint'.tr(),
+                        hintStyle: TextStyle(
+                          color: isDark ? Colors.white30 : Colors.black26,
+                          fontSize: 12,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(color: goldColor, width: 2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    // Pilihan letak catatan: Pinggir vs Tengah
+                    _buildAlignSelector(
+                      currentAlign: selectedAlign,
+                      onAlignChanged: (align) => setDialogState(() => selectedAlign = align),
+                      isDark: isDark,
+                      goldColor: goldColor,
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'collage.note_desc'.tr(namedArgs: {'n': '${rowIndex + 1}'}),
-                style: GoogleFonts.inter(
-                  fontSize: 12,
-                  color: isDark ? Colors.white70 : Colors.black54,
+              actions: [
+                if (currentNote.trim().isNotEmpty)
+                  TextButton.icon(
+                    icon: const Icon(Icons.delete_outline_rounded, size: 16, color: Colors.redAccent),
+                    label: Text('collage.delete_note'.tr(), style: const TextStyle(color: Colors.redAccent)),
+                    onPressed: () {
+                      setState(() {
+                        _rowNotes.remove(rowIndex);
+                        _rowNoteAlignments.remove(rowIndex);
+                      });
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text('common.cancel'.tr(), style: TextStyle(color: isDark ? Colors.white70 : Colors.black54)),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: controller,
-                maxLines: 3,
-                autofocus: true,
-                style: TextStyle(color: isDark ? Colors.white : Colors.black),
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: isDark ? const Color(0xFF2A2A30) : const Color(0xFFF4F4F6),
-                  hintText: 'collage.note_hint'.tr(),
-                  hintStyle: TextStyle(
-                    color: isDark ? Colors.white30 : Colors.black26,
-                    fontSize: 12,
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: isDark ? const Color(0xFFE2C474) : AppTheme.primaryRed,
+                    foregroundColor: isDark ? Colors.black : Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                   ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide.none,
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide(color: goldColor, width: 2),
-                  ),
+                  onPressed: () {
+                    final txt = controller.text.trim();
+                    setState(() {
+                      if (txt.isEmpty) {
+                        _rowNotes.remove(rowIndex);
+                        _rowNoteAlignments.remove(rowIndex);
+                      } else {
+                        _rowNotes[rowIndex] = txt;
+                        _rowNoteAlignments[rowIndex] = selectedAlign;
+                      }
+                    });
+                    Navigator.pop(ctx);
+                  },
+                  child: Text('collage.save_note'.tr()),
                 ),
-              ),
-            ],
-          ),
-          actions: [
-            if (currentNote.isNotEmpty)
-              TextButton(
-                onPressed: () {
-                  setState(() => _rowNotes.remove(rowIndex));
-                  Navigator.pop(ctx);
-                },
-                child: Text('collage.delete_note'.tr(), style: const TextStyle(color: Colors.redAccent)),
-              ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text('common.cancel'.tr(), style: TextStyle(color: isDark ? Colors.white70 : Colors.black54)),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: isDark ? const Color(0xFFE2C474) : AppTheme.primaryRed,
-                foregroundColor: isDark ? Colors.black : Colors.white,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              onPressed: () {
-                final txt = controller.text.trim();
-                setState(() {
-                  if (txt.isEmpty) {
-                    _rowNotes.remove(rowIndex);
-                  } else {
-                    _rowNotes[rowIndex] = txt;
-                  }
-                });
-                Navigator.pop(ctx);
-              },
-              child: Text('collage.save_note'.tr()),
-            ),
-          ],
+              ],
+            );
+          },
         );
       },
     );
   }
 
-  Widget _buildDraggablePhotoTile(int index, Color borderColor, bool isDark, {bool isPreviewOnly = false}) {
+  /// Per-Photo Note UI widget directly under each photo tile
+  Widget _buildPhotoNoteUI(int globalIndex, bool isDark, {bool isPreviewOnly = false}) {
+    if (globalIndex >= _selectedPhotos.length) return const SizedBox();
+    final photo = _selectedPhotos[globalIndex];
+    final String? note = _photoNotes[photo.path];
+    final bool hasNote = note != null && note.trim().isNotEmpty;
+    final Color goldColor = AppTheme.getGoldColor(context);
+    final Color cardBg = isDark ? const Color(0xFF1E1E22) : const Color(0xFFF0F0F4);
+    final Color textColor = isDark ? Colors.white : Colors.black87;
+
+    if (!hasNote) {
+      if (isPreviewOnly) return const SizedBox(height: 2.0);
+      return GestureDetector(
+        onTap: () => _showEditPhotoNoteDialog(globalIndex),
+        child: Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(top: 4, bottom: 2),
+          padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 6),
+          decoration: BoxDecoration(
+            color: isDark ? Colors.white.withOpacity(0.04) : Colors.black.withOpacity(0.03),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: isDark ? Colors.white12 : Colors.black12,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.add_comment_rounded, size: 12, color: isDark ? goldColor : AppTheme.primaryRed),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  'collage.add_photo_note'.tr(namedArgs: {'n': '${globalIndex + 1}'}),
+                  style: GoogleFonts.inter(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: isDark ? const Color(0xFFE0E0E6) : const Color(0xFF555555),
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onTap: isPreviewOnly ? null : () => _showEditPhotoNoteDialog(globalIndex),
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(top: 4, bottom: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: cardBg,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: isDark ? Colors.white10 : Colors.black12,
+          ),
+        ),
+        child: Text(
+          note.trim(),
+          style: GoogleFonts.inter(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w600,
+            color: textColor,
+            height: 1.25,
+          ),
+          textAlign: _photoNoteAlignments[photo.path] ?? TextAlign.center,
+          maxLines: 4,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+    );
+  }
+
+  /// Dialog to add/edit a note for an individual photo
+  void _showEditPhotoNoteDialog(int globalIndex) {
+    if (globalIndex >= _selectedPhotos.length) return;
+    final photo = _selectedPhotos[globalIndex];
+    final String currentNote = _photoNotes[photo.path] ?? '';
+    final controller = TextEditingController(text: currentNote);
+    TextAlign selectedAlign = _photoNoteAlignments[photo.path] ?? TextAlign.center;
+
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        final isDark = ThemeService.isDarkMode;
+        final goldColor = AppTheme.getGoldColor(ctx);
+
+        return StatefulBuilder(
+          builder: (dialogCtx, setDialogState) {
+            return AlertDialog(
+              backgroundColor: isDark ? const Color(0xFF1E1E22) : Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              title: Row(
+                children: [
+                  Icon(Icons.comment_rounded, color: goldColor, size: 20),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'collage.photo_note_title'.tr(namedArgs: {'n': '${globalIndex + 1}'}),
+                      style: GoogleFonts.outfit(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 17,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'collage.photo_note_desc'.tr(namedArgs: {'n': '${globalIndex + 1}'}),
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        color: isDark ? Colors.white70 : Colors.black54,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: controller,
+                      autofocus: true,
+                      maxLines: 3,
+                      maxLength: 120,
+                      style: GoogleFonts.inter(
+                        fontSize: 14,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: 'collage.photo_note_hint'.tr(),
+                        hintStyle: GoogleFonts.inter(
+                          fontSize: 13,
+                          color: isDark ? Colors.white30 : Colors.black26,
+                        ),
+                        filled: true,
+                        fillColor: isDark ? const Color(0xFF2A2A30) : const Color(0xFFF5F5FA),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide.none,
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: goldColor, width: 1.5),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    // Pilihan letak catatan: Pinggir vs Tengah
+                    _buildAlignSelector(
+                      currentAlign: selectedAlign,
+                      onAlignChanged: (align) => setDialogState(() => selectedAlign = align),
+                      isDark: isDark,
+                      goldColor: goldColor,
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                if (currentNote.trim().isNotEmpty)
+                  TextButton.icon(
+                    icon: const Icon(Icons.delete_outline_rounded, size: 16, color: Colors.redAccent),
+                    label: Text('collage.delete_note'.tr(), style: const TextStyle(color: Colors.redAccent)),
+                    onPressed: () {
+                      setState(() {
+                        _photoNotes.remove(photo.path);
+                        _photoNoteAlignments.remove(photo.path);
+                      });
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text('common.cancel'.tr(), style: TextStyle(color: isDark ? Colors.white70 : Colors.black54)),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: goldColor,
+                    foregroundColor: Colors.black,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  onPressed: () {
+                    final txt = controller.text.trim();
+                    setState(() {
+                      if (txt.isEmpty) {
+                        _photoNotes.remove(photo.path);
+                        _photoNoteAlignments.remove(photo.path);
+                      } else {
+                        _photoNotes[photo.path] = txt;
+                        _photoNoteAlignments[photo.path] = selectedAlign;
+                      }
+                    });
+                    Navigator.pop(ctx);
+                  },
+                  child: Text('collage.save_note'.tr(), style: const TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildDraggablePhotoTile(int index, Color borderColor, bool isDark, {bool isPreviewOnly = false, bool isOffscreenExport = false, bool hideVideoBadges = false}) {
     final photo = _selectedPhotos[index];
     final bool isHovered = _hoveredIndex == index && _draggingIndex != null && _draggingIndex != index;
     final Color goldColor = AppTheme.getGoldColor(context);
@@ -1853,7 +2682,7 @@ Widget build(BuildContext context) {
           children: [
             LayoutBuilder(
               builder: (context, constraints) {
-                return _buildCroppedPhotoWidget(photo, constraints.maxWidth);
+                return _buildCroppedPhotoWidget(photo, constraints.maxWidth, isOffscreenExport: isOffscreenExport, hideVideoBadges: hideVideoBadges);
               },
             ),
             if (_isRightWrong && _selectedTemplate == CollageTemplateType.col2Vertical)
@@ -1943,7 +2772,7 @@ Widget build(BuildContext context) {
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: Image.file(
-                  File(photo.path),
+                  File(photo.thumbnailPath.isNotEmpty ? photo.thumbnailPath : photo.path),
                   fit: BoxFit.fitWidth,
                 ),
               ),
@@ -1977,7 +2806,7 @@ Widget build(BuildContext context) {
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(6),
                 child: Image.file(
-                  File(photo.path),
+                  File(photo.thumbnailPath.isNotEmpty ? photo.thumbnailPath : photo.path),
                   fit: BoxFit.fitWidth,
                 ),
               ),
@@ -2007,7 +2836,7 @@ Widget build(BuildContext context) {
                 children: [
                   LayoutBuilder(
                     builder: (context, constraints) {
-                      return _buildCroppedPhotoWidget(photo, constraints.maxWidth);
+                      return _buildCroppedPhotoWidget(photo, constraints.maxWidth, isOffscreenExport: false);
                     },
                   ),
 
@@ -2051,12 +2880,15 @@ Widget build(BuildContext context) {
                     ),
                   ),
 
-                  // Action Badges in Top-Right Corner (Preview Icon + Crop/Zoom Icon)
+                  // Action Badges in Top-Right Corner (Preview + Edit + Crop/Zoom + Remove)
                   Positioned(
                     top: 4,
                     right: 4,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+                    left: 28,
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 4,
+                      runSpacing: 4,
                       children: [
                         // Full Screen Preview Icon Button
                         InkWell(
@@ -2072,7 +2904,24 @@ Widget build(BuildContext context) {
                             child: Icon(Icons.fullscreen_rounded, size: 13, color: goldColor),
                           ),
                         ),
-                        const SizedBox(width: 4),
+                        // Edit Photo / Video Button
+                        InkWell(
+                          onTap: () => _editPhotoAtIndex(index),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.all(4),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withOpacity(0.75),
+                              shape: BoxShape.circle,
+                              border: Border.all(color: goldColor, width: 1),
+                            ),
+                            child: Icon(
+                              photo.isVideo ? Icons.content_cut_rounded : Icons.auto_fix_high_rounded,
+                              size: 13,
+                              color: goldColor,
+                            ),
+                          ),
+                        ),
                         // Crop & Zoom Editor Button
                         InkWell(
                           onTap: () => _showZoomAndCropDialog(photo),
@@ -2087,7 +2936,6 @@ Widget build(BuildContext context) {
                             child: Icon(Icons.crop_rotate_rounded, size: 13, color: goldColor),
                           ),
                         ),
-                        const SizedBox(width: 4),
                         // Remove Photo Button
                         InkWell(
                           onTap: () {
@@ -2119,9 +2967,36 @@ Widget build(BuildContext context) {
     );
   }
 
-  Widget _buildCroppedPhotoWidget(WatermarkedPhoto photo, double columnW) {
+  Widget _buildCroppedPhotoWidget(WatermarkedPhoto photo, double columnW, {bool isOffscreenExport = false, bool hideVideoBadges = false}) {
     final ui.Image? uiImg = _uiImageCache[photo.path];
     final crop = _photoCrops[photo.id] ?? const PhotoCropData();
+
+    if (photo.isVideo) {
+      if (isOffscreenExport) {
+        final Key? slotKey = _videoSlotKeys[photo.id];
+        final double aspect = _photoSizeMode == PhotoSizeMode.square ? 1.0 : (3.0 / 4.0);
+        final double boxH = columnW / aspect;
+
+        return SizedBox(
+          key: slotKey,
+          width: columnW,
+          height: boxH,
+          child: const ColoredBox(color: Colors.transparent),
+        );
+      }
+
+      return CollageVideoTile(
+        key: ValueKey('video_${photo.id}'),
+        videoPath: photo.path,
+        thumbnailPath: photo.thumbnailPath,
+        photoSizeMode: _photoSizeMode,
+        crop: crop,
+        columnWidth: columnW,
+        isTransparentForExport: false,
+        hideOverlayBadges: hideVideoBadges,
+        onDoubleTap: () => _showZoomAndCropDialog(photo),
+      );
+    }
 
     if (uiImg != null) {
       final double imgW = uiImg.width.toDouble();
@@ -2155,25 +3030,60 @@ Widget build(BuildContext context) {
       );
     }
 
-    final double aspect = _photoSizeMode == PhotoSizeMode.square ? 1.0 : (3.0 / 5.0);
+    final String fallbackPath = photo.isVideo ? photo.thumbnailPath : photo.path;
+    final double aspect = _photoSizeMode == PhotoSizeMode.square ? 1.0 : (3.0 / 4.0);
     return AspectRatio(
       aspectRatio: aspect,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(6),
         child: Image.file(
-          File(photo.path),
+          File(fallbackPath),
           fit: _photoSizeMode == PhotoSizeMode.square ? BoxFit.cover : BoxFit.fitWidth,
+          errorBuilder: (_, __, ___) => Container(
+            color: Colors.black26,
+            child: const Center(
+              child: Icon(Icons.videocam_rounded, color: Colors.white54, size: 28),
+            ),
+          ),
         ),
       ),
     );
   }
 
-  void _showZoomAndCropDialog(WatermarkedPhoto photo) {
-    final ui.Image? uiImg = _uiImageCache[photo.path];
+  Future<void> _showZoomAndCropDialog(WatermarkedPhoto photo) async {
+    ui.Image? uiImg = _uiImageCache[photo.path];
+    String targetPath = photo.path;
+    if (photo.isVideo) {
+      String? tPath = photo.thumbnailPath;
+      if (!File(tPath).existsSync() || tPath == photo.path) {
+        tPath = await VideoWatermarkService.getVideoThumbnail(photo.path);
+      }
+      if (tPath != null && File(tPath).existsSync()) {
+        targetPath = tPath;
+      }
+    }
+
     if (uiImg == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('common.loading_image'.trSafe())),
-      );
+      final file = File(targetPath);
+      if (file.existsSync()) {
+        try {
+          final bytes = await file.readAsBytes();
+          final codec = await ui.instantiateImageCodec(bytes);
+          final frame = await codec.getNextFrame();
+          uiImg = frame.image;
+          _uiImageCache[photo.path] = uiImg;
+        } catch (e) {
+          debugPrint('Error loading image for zoom dialog: $e');
+        }
+      }
+    }
+
+    if (uiImg == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('common.loading_image'.trSafe())),
+        );
+      }
       return;
     }
 
@@ -2187,6 +3097,34 @@ Widget build(BuildContext context) {
     final double containerH = _photoSizeMode == PhotoSizeMode.square
         ? viewportSize
         : (viewportSize * (imgH / imgW)).clamp(160.0, 340.0);
+
+    // Pre-populate transform matrix if existing crop was saved
+    final existingCrop = _photoCrops[photo.id];
+    if (existingCrop != null && !existingCrop.isDefault) {
+      final double cropW = (existingCrop.right - existingCrop.left).clamp(0.05, 1.0);
+      final double scale = (1.0 / cropW).clamp(1.0, 5.0);
+      final double cx = (existingCrop.left + existingCrop.right) / 2.0;
+      final double cy = (existingCrop.top + existingCrop.bottom) / 2.0;
+
+      final double s0 = _photoSizeMode == PhotoSizeMode.square
+          ? (containerW / imgW > containerH / imgH ? containerW / imgW : containerH / imgH)
+          : (containerW / imgW < containerH / imgH ? containerW / imgW : containerH / imgH);
+
+      final double rw = imgW * s0;
+      final double rh = imgH * s0;
+
+      final double ox = (containerW - rw) / 2.0;
+      final double oy = (containerH - rh) / 2.0;
+
+      final double tx = containerW / 2.0 - (cx * rw * scale) - (ox * scale);
+      final double ty = containerH / 2.0 - (cy * rh * scale) - (oy * scale);
+
+      transformController.value = Matrix4.identity()
+        ..translate(tx, ty)
+        ..scale(scale);
+    }
+
+    if (!mounted) return;
 
     showDialog(
       context: context,
@@ -2206,7 +3144,7 @@ Widget build(BuildContext context) {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Zoom & Crop Foto',
+                      photo.isVideo ? 'Zoom & Crop Video' : 'Zoom & Crop Foto',
                       style: GoogleFonts.outfit(
                         color: textPrim,
                         fontWeight: FontWeight.bold,
@@ -2220,7 +3158,9 @@ Widget build(BuildContext context) {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    'Cubit dengan 2 jari untuk zoom (perbesar/perkecil) dan geser posisi foto sesuai batas bingkai kolase.',
+                    photo.isVideo
+                        ? 'Cubit dengan 2 jari untuk zoom (perbesar/perkecil) dan geser posisi frame video sesuai batas bingkai kolase.'
+                        : 'Cubit dengan 2 jari untuk zoom (perbesar/perkecil) dan geser posisi foto sesuai batas bingkai kolase.',
                     style: GoogleFonts.inter(color: textSec, fontSize: 11),
                     textAlign: TextAlign.center,
                   ),
@@ -2248,12 +3188,58 @@ Widget build(BuildContext context) {
                         minScale: 1.0,
                         maxScale: 5.0,
                         clipBehavior: Clip.hardEdge,
-                        child: Image.file(
-                          File(photo.path),
-                          width: containerW,
-                          height: containerH,
-                          fit: _photoSizeMode == PhotoSizeMode.square ? BoxFit.cover : BoxFit.contain,
-                        ),
+                        child: photo.isVideo
+                            ? Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  Image.file(
+                                    File(targetPath),
+                                    width: containerW,
+                                    height: containerH,
+                                    fit: _photoSizeMode == PhotoSizeMode.square ? BoxFit.cover : BoxFit.contain,
+                                    errorBuilder: (_, __, ___) => RawImage(
+                                      image: uiImg,
+                                      width: containerW,
+                                      height: containerH,
+                                      fit: _photoSizeMode == PhotoSizeMode.square ? BoxFit.cover : BoxFit.contain,
+                                    ),
+                                  ),
+                                  Positioned(
+                                    bottom: 8,
+                                    left: 8,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withOpacity(0.75),
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(color: Colors.white24, width: 0.8),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(Icons.videocam_rounded, color: Colors.redAccent, size: 14),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            'FRAME VIDEO',
+                                            style: GoogleFonts.outfit(
+                                              color: Colors.white,
+                                              fontSize: 9,
+                                              fontWeight: FontWeight.bold,
+                                              letterSpacing: 0.5,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : Image.file(
+                                File(photo.path),
+                                width: containerW,
+                                height: containerH,
+                                fit: _photoSizeMode == PhotoSizeMode.square ? BoxFit.cover : BoxFit.contain,
+                              ),
                       ),
                     ),
                   ),
@@ -2354,7 +3340,7 @@ Widget build(BuildContext context) {
     final Color goldColor = AppTheme.getGoldColor(context);
 
     return AspectRatio(
-      aspectRatio: _photoSizeMode == PhotoSizeMode.square ? 1.0 : (3.0 / 5.0),
+      aspectRatio: _photoSizeMode == PhotoSizeMode.square ? 1.0 : (3.0 / 4.0),
       child: InkWell(
         onTap: () async {
           showModalBottomSheet(
@@ -2383,6 +3369,7 @@ Widget build(BuildContext context) {
                           setState(() {
                             _selectedPhotos.addAll(result);
                           });
+                          _loadUiImages();
                         }
                       },
                     ),
@@ -2399,6 +3386,7 @@ Widget build(BuildContext context) {
                           setState(() {
                             _selectedPhotos.addAll(result);
                           });
+                          _loadUiImages();
                         }
                       },
                     ),
@@ -2451,7 +3439,72 @@ Widget build(BuildContext context) {
     );
   }
 
+  Future<void> _editPhotoAtIndex(int index) async {
+    if (index < 0 || index >= _selectedPhotos.length) return;
+    final photo = _selectedPhotos[index];
+    File? editedFile;
+
+    if (photo.isVideo) {
+      editedFile = await Navigator.push<File>(
+        context,
+        MaterialPageRoute(
+          builder: (context) => VideoEditScreen(photo: photo),
+        ),
+      );
+    } else {
+      editedFile = await Navigator.push<File>(
+        context,
+        MaterialPageRoute(
+          builder: (context) => PhotoEditScreen(photo: photo),
+        ),
+      );
+    }
+
+    if (editedFile != null && mounted) {
+      String thumbPath = '';
+      if (photo.isVideo) {
+        final t = await VideoWatermarkService.getVideoThumbnail(editedFile.path);
+        thumbPath = t ?? '';
+      }
+      final newPhoto = WatermarkedPhoto(
+        id: editedFile.path,
+        path: editedFile.path,
+        dateTaken: DateTime.now(),
+        locationText: photo.locationText,
+        branchName: photo.branchName,
+        fileSize: editedFile.lengthSync(),
+        previewPath: thumbPath.isNotEmpty ? thumbPath : null,
+      );
+
+      setState(() {
+        _selectedPhotos[index] = newPhoto;
+        _photoCrops.remove(photo.id);
+        if (_photoNotes.containsKey(photo.path)) {
+          _photoNotes[newPhoto.path] = _photoNotes[photo.path]!;
+        }
+        if (_photoNoteAlignments.containsKey(photo.path)) {
+          _photoNoteAlignments[newPhoto.path] = _photoNoteAlignments[photo.path]!;
+        }
+      });
+
+      await _loadUiImages();
+    }
+  }
+
   void _showFullScreenImagePreview(WatermarkedPhoto photo) {
+    if (photo.isVideo) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => PhotoViewScreen(
+            photos: [photo],
+            initialIndex: 0,
+            onDelete: () {},
+          ),
+        ),
+      );
+      return;
+    }
     showDialog(
       context: context,
       builder: (ctx) {
@@ -2470,17 +3523,41 @@ Widget build(BuildContext context) {
               Positioned(
                 top: 20,
                 right: 20,
-                child: InkWell(
-                  onTap: () => Navigator.pop(ctx),
-                  child: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withOpacity(0.8),
-                      shape: BoxShape.circle,
-                      border: Border.all(color: AppTheme.getGoldColor(context), width: 1.5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    InkWell(
+                      onTap: () async {
+                        Navigator.pop(ctx);
+                        final index = _selectedPhotos.indexOf(photo);
+                        if (index != -1) {
+                          await _editPhotoAtIndex(index);
+                        }
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.8),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: AppTheme.getGoldColor(context), width: 1.5),
+                        ),
+                        child: const Icon(Icons.auto_fix_high_rounded, color: Colors.white, size: 24),
+                      ),
                     ),
-                    child: const Icon(Icons.close_rounded, color: Colors.white, size: 24),
-                  ),
+                    const SizedBox(width: 12),
+                    InkWell(
+                      onTap: () => Navigator.pop(ctx),
+                      child: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.8),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: AppTheme.getGoldColor(context), width: 1.5),
+                        ),
+                        child: const Icon(Icons.close_rounded, color: Colors.white, size: 24),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
