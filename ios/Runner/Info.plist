@@ -30,6 +30,10 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Aplikasi ini memerlukan akses kamera untuk mengambil foto dan merekam video.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Aplikasi ini memakai lokasi hanya saat aplikasi dibuka, untuk mencetak alamat pada watermark foto dan video.</string>
+	<key>NSLocationAlwaysUsageDescription</key>
+	<string>Aplikasi ini memakai lokasi hanya saat aplikasi dibuka, untuk mencetak alamat pada watermark foto dan video.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Aplikasi ini memerlukan akses lokasi untuk menyematkan watermark lokasi pada foto.</string>
 	<key>NSMicrophoneUsageDescription</key>
