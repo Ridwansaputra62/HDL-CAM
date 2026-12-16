@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:hdl_cam/core/services/brand_asset_service.dart';
 import 'package:hdl_cam/screens/camera_screen.dart';
-import 'package:hdl_cam/screens/store_activation_screen.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -19,9 +18,7 @@ class _SplashScreenState extends State<SplashScreen> {
     Future.delayed(const Duration(milliseconds: 2000), () {
       if (!mounted) return;
 
-      final Widget destination = BrandAssetService.isSetupCompleted
-          ? const CameraScreen()
-          : const StoreActivationScreen();
+      const Widget destination = CameraScreen();
 
       Navigator.of(context).pushReplacement(
         PageRouteBuilder(

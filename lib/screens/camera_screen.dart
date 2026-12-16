@@ -21,7 +21,6 @@ import 'package:hdl_cam/core/services/app_settings_service.dart';
 import 'package:hdl_cam/core/services/locale_service.dart';
 import 'package:hdl_cam/core/services/brand_asset_service.dart';
 import 'package:hdl_cam/core/services/watermark_queue_service.dart';
-import 'package:hdl_cam/screens/store_activation_screen.dart';
 import 'package:hdl_cam/core/services/app_route_observer.dart';
 
 class CameraScreen extends StatefulWidget {
@@ -2122,44 +2121,6 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   ),
                 ],
               ],
-              const Divider(),
-              ListTile(
-                leading: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: AppTheme.primaryRed.withOpacity(0.12),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Icon(Icons.tune_rounded, color: AppTheme.primaryRed, size: 22),
-                ),
-                title: Text(
-                  BrandAssetService.isActivated ? 'camera.mode_store_active'.trSafe() : 'camera.mode_general_neutral'.trSafe(),
-                  style: GoogleFonts.outfit(
-                    color: AppTheme.getTextPrimary(context),
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  BrandAssetService.isActivated
-                      ? 'camera.tap_switch_general'.trSafe()
-                      : 'camera.tap_activate_hdl'.trSafe(),
-                  style: GoogleFonts.outfit(color: Colors.grey, fontSize: 12),
-                ),
-                trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16, color: Colors.grey),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const StoreActivationScreen(fromSettings: true)),
-                  ).then((_) {
-                    if (mounted) {
-                      setState(() {
-                        _selectedLogoPath = AppSettingsService.watermarkLogo;
-                      });
-                    }
-                  });
-                },
-              ),
             ],
             ),
           ),
