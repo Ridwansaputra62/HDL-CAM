@@ -18,6 +18,7 @@ import 'package:hdl_cam/core/services/app_settings_service.dart';
 import 'package:hdl_cam/core/services/locale_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
+import 'package:hdl_cam/core/utils/share_origin.dart';
 import 'package:hdl_cam/core/widgets/custom_logo_dialog.dart';
 import 'package:hdl_cam/core/services/video_watermark_service.dart';
 import 'package:hdl_cam/screens/photo_view_screen.dart';
@@ -519,12 +520,13 @@ class _ComparisonTemplateScreenState extends State<ComparisonTemplateScreen> {
       await Share.shareXFiles(
         [xFile],
         text: isVideo ? 'Video Kolase HDL-CAM 🎬' : 'Kolase Foto HDL-CAM 📸',
+        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (e) {
       debugPrint('Error with Share.shareXFiles: $e');
       try {
         final xFile = XFile(filePath);
-        await Share.shareXFiles([xFile]);
+        await Share.shareXFiles([xFile], sharePositionOrigin: shareOriginOf(context));
       } catch (err) {
         debugPrint('Fallback share failed: $err');
         if (mounted) {

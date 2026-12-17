@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:hdl_cam/core/utils/share_origin.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:google_fonts/google_fonts.dart';
@@ -188,6 +189,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
       await Share.shareXFiles(
         xFiles,
         text: 'Foto dari HDL-CAM 📸',
+        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (e) {
       debugPrint('Error sharing photos: $e');

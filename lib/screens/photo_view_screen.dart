@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:hdl_cam/core/utils/share_origin.dart';
 import 'package:video_player/video_player.dart';
 import 'package:hdl_cam/core/models/watermarked_photo.dart';
 import 'package:hdl_cam/core/services/locale_service.dart';
@@ -188,6 +189,7 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
       await Share.shareXFiles(
         [xFile],
         text: photo.isVideo ? 'photo_view.share_video_title'.tr() : 'photo_view.share_photo_title'.tr(),
+        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (e) {
       debugPrint('Error sharing media: $e');
