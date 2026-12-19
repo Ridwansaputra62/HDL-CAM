@@ -1,15 +1,3 @@
-buildscript {
-    ext.kotlin_version = '1.9.10'
-    repositories {
-        google()
-        mavenCentral()
-    }
-
-    dependencies {
-        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
-    }
-}
-
 allprojects {
     repositories {
         google()
@@ -27,37 +15,7 @@ subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"
 }
 subprojects {
-    afterEvaluate { project ->
-        if (project.hasProperty("android")) {
-            project.android {
-                if (namespace == null) {
-                    def manifest = new File(project.projectDir, "src/main/AndroidManifest.xml")
-                    if (manifest.exists()) {
-                        def parsed = new XmlSlurper().parse(manifest)
-                        if (parsed.@package?.toString()) {
-                            namespace parsed.@package.toString()
-                        }
-                    }
-                    if (namespace == null) {
-                        namespace project.group.toString()
-                    }
-                }
-            }
-        }
-    }
     project.evaluationDependsOn(':app')
-    project.configurations.all {
-        resolutionStrategy.eachDependency { details ->
-            if (details.requested.group == 'org.jetbrains.kotlin') {
-                details.useVersion '1.9.10'
-            }
-        }
-    }
-    tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
-        kotlinOptions {
-            jvmTarget = "1.8"
-        }
-    }
 }
 
 tasks.register("clean", Delete) {

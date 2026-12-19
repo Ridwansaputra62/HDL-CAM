@@ -22,29 +22,6 @@ class BrandAssetService {
   static const String _authHash =
       '2b6d93c2355a841874533593f1be7968ad90fe7230a0503d9acd2e0429c30cac';
 
-  static String _decodeBytes(List<int> encoded) =>
-      utf8.decode(encoded.map((b) => b ^ 0x5A).toList());
-
-  static const List<int> _legacyBaseBytes = [
-    50, 46, 46, 42, 41, 96, 117, 117, 40, 59, 45, 116, 61, 51, 46, 50, 47, 56,
-    47, 41, 63, 40, 57, 53, 52, 46, 63, 52, 46, 116, 57, 53, 55, 117, 8, 51,
-    62, 45, 59, 52, 41, 59, 42, 47, 46, 40, 59, 108, 104, 117, 50, 59, 51, 62,
-    51, 54, 59, 53, 119, 57, 59, 55, 117, 55, 59, 51, 52, 117, 59, 41, 41, 63,
-    46, 41, 117, 51, 55, 59, 61, 63, 41,
-  ];
-  static const List<int> _legacyLogo1Bytes = [
-    50, 59, 51, 62, 51, 54, 59, 53, 5, 54, 53, 61, 53, 116, 42, 52, 61,
-  ];
-  static const List<int> _legacyLogo1AltBytes = [
-    50, 59, 51, 62, 51, 54, 59, 53, 5, 54, 53, 61, 53, 107, 116, 42, 52, 61,
-  ];
-  static const List<int> _legacyPanda1Bytes = [
-    50, 59, 51, 62, 51, 54, 59, 53, 5, 42, 59, 52, 62, 59, 116, 42, 52, 61,
-  ];
-  static const List<int> _legacyPanda2Bytes = [
-    50, 59, 51, 62, 51, 54, 59, 53, 5, 42, 59, 52, 62, 59, 104, 116, 42, 52, 61,
-  ];
-
   /// Known byte lengths of neutral/general placeholder files so dummy remote files are skipped.
   static const Map<String, int> _dummyAssetSizes = {
     'logo': 103385,
@@ -58,14 +35,14 @@ class BrandAssetService {
   // then falls back automatically if HDL-CAM/server_assets has not been pushed yet.
   static final List<String> _baseUrls = [
     'https://raw.githubusercontent.com/Ridwansaputra62/HDL-CAM/main/server_assets',
-    _decodeBytes(_legacyBaseBytes),
+    'https://raw.githubusercontent.com/Ridwansaputra62/haidilao-cam/main/assets/images',
   ];
 
   static final Map<String, List<String>> _remoteCandidateFiles = {
     'logo': [
       'hdl_logo_1.png',
-      _decodeBytes(_legacyLogo1Bytes),
-      _decodeBytes(_legacyLogo1AltBytes),
+      'haidilao_logo.png',
+      'haidilao_logo1.png',
     ],
     'hi_logo': [
       'hdl_logo_2.png',
@@ -74,11 +51,11 @@ class BrandAssetService {
     ],
     'panda1': [
       'hdl_panda_1.png',
-      _decodeBytes(_legacyPanda1Bytes),
+      'haidilao_panda.png',
     ],
     'panda2': [
       'hdl_panda_2.png',
-      _decodeBytes(_legacyPanda2Bytes),
+      'haidilao_panda2.png',
     ],
     'splash': [
       'splash_screen.png',

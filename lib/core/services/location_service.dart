@@ -405,10 +405,11 @@ class LocationService {
 
       // Stage 1: Native system geocoder using the app's active localeIdentifier
       try {
+        // geocoding 4.x sets the locale once instead of per call.
+        await setLocaleIdentifier(localeIdentifier);
         final List<Placemark> placemarks = await placemarkFromCoordinates(
           lat,
           lng,
-          localeIdentifier: localeIdentifier,
         ).timeout(const Duration(seconds: 3));
 
         if (placemarks.isNotEmpty) {

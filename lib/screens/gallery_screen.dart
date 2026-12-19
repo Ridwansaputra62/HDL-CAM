@@ -6,6 +6,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:easy_localization/easy_localization.dart';
+import 'package:hdl_cam/core/utils/share_origin.dart';
 import 'package:hdl_cam/core/models/watermarked_photo.dart';
 import 'package:hdl_cam/core/services/locale_service.dart';
 import 'package:hdl_cam/core/services/photo_storage_service.dart';
@@ -187,6 +188,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
     try {
       await Share.shareXFiles(
         xFiles,
+        sharePositionOrigin: shareOriginOf(context),
         text: 'Foto dari HDL-CAM 📸',
       );
     } catch (e) {

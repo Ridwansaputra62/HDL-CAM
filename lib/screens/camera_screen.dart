@@ -691,7 +691,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _autoRecoveryAttempts = 0;
     _autoRecoveryTimer?.cancel();
     _backgroundCameraDisposeTimer?.cancel();
-    NativeDeviceOrientationCommunicator().resume();
+    _resumeOrientationSensor();
     _loadLatestPhotoInfo();
     if (BrandAssetService.isActivated) {
       final activeServerLogo = BrandAssetService.activeWatermarkLogo;
@@ -759,8 +759,33 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
   }
 
+  bool _orientationPaused = false;
+
+  // native_device_orientation 2.0.2 on iOS replies to the "pause" method call
+  // with a Swift Void value, which the Flutter codec cannot encode, and the
+  // app aborts (SIGABRT). On iOS, pause the Dart subscription instead.
+  void _pauseOrientationSensor() {
+    if (_orientationPaused) return;
+    _orientationPaused = true;
+    if (Platform.isIOS) {
+      _orientationSubscription?.pause();
+    } else {
+      NativeDeviceOrientationCommunicator().pause();
+    }
+  }
+
+  void _resumeOrientationSensor() {
+    if (!_orientationPaused) return;
+    _orientationPaused = false;
+    if (Platform.isIOS) {
+      _orientationSubscription?.resume();
+    } else {
+      NativeDeviceOrientationCommunicator().resume();
+    }
+  }
+
   Future<void> _stopCameraForNavigation() async {
-    NativeDeviceOrientationCommunicator().pause();
+    _pauseOrientationSensor();
     final oldController = _controller;
     _controller = null;
     if (mounted) {
@@ -794,7 +819,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (state == AppLifecycleState.paused) {
       _autoRecoveryTimer?.cancel();
       _backgroundCameraDisposeTimer?.cancel();
-      NativeDeviceOrientationCommunicator().pause();
+      _pauseOrientationSensor();
       if (_isRecordingVideo) {
         _toggleVideoRecording();
       }
@@ -814,7 +839,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       if (isCurrentRoute) {
         _isCoveredByRoute = false;
       }
-      NativeDeviceOrientationCommunicator().resume();
+      _resumeOrientationSensor();
       if (!_isCoveredByRoute) {
         _handleAppResumed();
       }

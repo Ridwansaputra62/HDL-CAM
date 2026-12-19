@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:gal/gal.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:hdl_cam/core/utils/share_origin.dart';
 import 'package:hdl_cam/core/models/photo_crop_data.dart';
 import 'package:hdl_cam/core/models/watermarked_photo.dart';
 import 'package:hdl_cam/core/services/collage_service.dart';
@@ -525,13 +526,14 @@ class _ComparisonTemplateScreenState extends State<ComparisonTemplateScreen> {
       final xFile = XFile(filePath, mimeType: isVideo ? 'video/mp4' : 'image/jpeg');
       await Share.shareXFiles(
         [xFile],
+        sharePositionOrigin: shareOriginOf(context),
         text: isVideo ? 'Video Kolase HDL-CAM 🎬' : 'Kolase Foto HDL-CAM 📸',
       );
     } catch (e) {
       debugPrint('Error with Share.shareXFiles: $e');
       try {
         final xFile = XFile(filePath);
-        await Share.shareXFiles([xFile]);
+        await Share.shareXFiles([xFile], sharePositionOrigin: shareOriginOf(context));
       } catch (err) {
         debugPrint('Fallback share failed: $err');
         if (mounted) {

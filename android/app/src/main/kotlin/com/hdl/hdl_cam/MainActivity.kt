@@ -17,6 +17,7 @@ import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.ScaleAndRotateTransformation
+import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -243,7 +244,7 @@ class MainActivity: FlutterActivity() {
                                         bitmap
                                     }
                                     val overlay = BitmapOverlay.createStaticBitmapOverlay(finalBitmap)
-                                    effectsList.add(OverlayEffect(ImmutableList.of(overlay)))
+                                    effectsList.add(OverlayEffect(ImmutableList.of<TextureOverlay>(overlay)))
                                 }
                             }
                         }
@@ -596,7 +597,7 @@ class MainActivity: FlutterActivity() {
                                     val mediaItem = MediaItem.fromUri(Uri.fromFile(longestSlot.file))
                                     val effectsList = mutableListOf<Effect>()
                                     effectsList.add(Presentation.createForWidthAndHeight(collageWidth, collageHeight, Presentation.LAYOUT_SCALE_TO_FIT))
-                                    effectsList.add(OverlayEffect(ImmutableList.of(dynamicOverlay)))
+                                    effectsList.add(OverlayEffect(ImmutableList.of<TextureOverlay>(dynamicOverlay)))
 
                                     val editedMediaItem = EditedMediaItem.Builder(mediaItem)
                                         .setEffects(Effects(listOf(), effectsList))
@@ -879,7 +880,7 @@ class MainActivity: FlutterActivity() {
 
                 val effectsList = mutableListOf<Effect>()
                 effectsList.add(Presentation.createForWidthAndHeight(targetW, targetH, Presentation.LAYOUT_SCALE_TO_FIT))
-                effectsList.add(OverlayEffect(ImmutableList.of(recordingOverlay)))
+                effectsList.add(OverlayEffect(ImmutableList.of<TextureOverlay>(recordingOverlay)))
 
                 val editedMediaItem = EditedMediaItem.Builder(mediaItem)
                     .setEffects(Effects(listOf(), effectsList))
