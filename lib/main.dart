@@ -12,18 +12,19 @@ import 'package:hdl_cam/screens/splash_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Initialize date formatting for all supported locales
-  await initializeDateFormatting('id_ID', null);
-  await initializeDateFormatting('en_US', null);
-  await initializeDateFormatting('zh_CN', null);
-  await initializeDateFormatting('id', null);
-  await initializeDateFormatting('en', null);
-  await initializeDateFormatting('zh', null);
-  await EasyLocalization.ensureInitialized();
-
-  // Initialize Theme Service, Brand Assets & App Settings
-  await ThemeService.init();
-  await BrandAssetService.init();
+  // Initialize date formatting, localization, theme, and brand assets in parallel
+  // so the single Flutter SplashScreen renders with minimal cold-start delay.
+  await Future.wait([
+    initializeDateFormatting('id_ID', null),
+    initializeDateFormatting('en_US', null),
+    initializeDateFormatting('zh_CN', null),
+    initializeDateFormatting('id', null),
+    initializeDateFormatting('en', null),
+    initializeDateFormatting('zh', null),
+    EasyLocalization.ensureInitialized(),
+    ThemeService.init(),
+    BrandAssetService.init(),
+  ]);
   await AppSettingsService.init();
 
   // Lock interface to portraitUp so camera page and layout never rotate
@@ -50,6 +51,7 @@ class HdlCameraApp extends StatelessWidget {
     return ValueListenableBuilder<ThemeMode>(
       valueListenable: ThemeService.themeNotifier,
       builder: (context, currentThemeMode, child) {
+        final easyLoc = EasyLocalization.of(context);
         return MaterialApp(
           title: 'HDL-CAM',
           debugShowCheckedModeBanner: false,
@@ -57,9 +59,9 @@ class HdlCameraApp extends StatelessWidget {
           theme: AppTheme.lightTheme,
           darkTheme: AppTheme.darkTheme,
           themeMode: currentThemeMode,
-          localizationsDelegates: context.localizationDelegates,
-          supportedLocales: context.supportedLocales,
-          locale: context.locale,
+          localizationsDelegates: easyLoc?.delegates,
+          supportedLocales: easyLoc?.supportedLocales ?? const [Locale('id'), Locale('en'), Locale('zh')],
+          locale: easyLoc?.locale,
           home: const SplashScreen(),
         );
       },

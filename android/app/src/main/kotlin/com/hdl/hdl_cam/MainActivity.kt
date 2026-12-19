@@ -16,6 +16,7 @@ import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -44,28 +45,6 @@ import android.os.Looper
 @OptIn(UnstableApi::class)
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.hdl.hdl_cam/video_watermark"
-
-    override fun onCreate(savedInstanceState: android.os.Bundle?) {
-        super.onCreate(savedInstanceState)
-        try {
-            val candidates = listOf(
-                File(filesDir, "splash_screen.png"),
-                File(filesDir, "app_flutter/brand_assets/splash_screen.png"),
-                File(filesDir.parentFile, "app_flutter/brand_assets/splash_screen.png")
-            )
-            val downloadedSplash = candidates.firstOrNull { it.exists() && it.length() > 0 }
-            if (downloadedSplash != null) {
-                val bitmap = BitmapFactory.decodeFile(downloadedSplash.absolutePath)
-                if (bitmap != null) {
-                    val drawable = android.graphics.drawable.BitmapDrawable(resources, bitmap)
-                    window.setBackgroundDrawable(drawable)
-                    window.decorView.background = drawable
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -169,6 +148,7 @@ class MainActivity: FlutterActivity() {
                     val targetAspectRatio = call.argument<Double>("targetAspectRatio")?.toFloat()
                     val targetWidthArg = call.argument<Int>("targetWidth")
                     val targetHeightArg = call.argument<Int>("targetHeight")
+                    val isFrontCamera = call.argument<Boolean>("isFrontCamera") ?: false
 
                     if (inputPath == null || outputPath == null) {
                         result.error("INVALID_ARGS", "inputPath and outputPath required", null)
@@ -210,34 +190,52 @@ class MainActivity: FlutterActivity() {
                             android.util.Log.w("VideoWatermark", "Could not extract video dimensions: ${e.message}")
                         }
 
-                        // Target dimensions for output video & watermark alignment
-                        val targetWidth: Int
-                        val targetHeight: Int
+                        // Target dimensions for output video & watermark alignment (16-pixel macroblock aligned for H.264)
+                        val rawTargetW: Int
+                        val rawTargetH: Int
                         if (targetWidthArg != null && targetHeightArg != null && targetWidthArg > 0 && targetHeightArg > 0) {
-                            targetWidth = targetWidthArg
-                            targetHeight = targetHeightArg
+                            rawTargetW = targetWidthArg
+                            rawTargetH = targetHeightArg
                         } else if (targetAspectRatio != null && targetAspectRatio > 0f) {
                             val rawAspect = rawVideoWidth.toFloat() / rawVideoHeight.toFloat()
                             if (rawAspect > targetAspectRatio) {
-                                targetWidth = ((rawVideoHeight * targetAspectRatio) / 2).toInt() * 2
-                                targetHeight = rawVideoHeight
+                                rawTargetW = (rawVideoHeight * targetAspectRatio).toInt()
+                                rawTargetH = rawVideoHeight
                             } else {
-                                targetWidth = rawVideoWidth
-                                targetHeight = ((rawVideoWidth / targetAspectRatio) / 2).toInt() * 2
+                                rawTargetW = rawVideoWidth
+                                rawTargetH = (rawVideoWidth / targetAspectRatio).toInt()
                             }
                         } else {
-                            targetWidth = rawVideoWidth
-                            targetHeight = rawVideoHeight
+                            rawTargetW = rawVideoWidth
+                            rawTargetH = rawVideoHeight
                         }
+                        val targetWidth = (((rawTargetW + 8) / 16) * 16).coerceAtLeast(16)
+                        val targetHeight = (((rawTargetH + 8) / 16) * 16).coerceAtLeast(16)
 
-                        // 1. Precise Crop & Scale Effect matching exact output dimensions
+                        // 1. Slight overscan (1.5%) + Precise Crop & Scale Effect matching exact output dimensions
+                        // Eliminates any 1-2px hardware sensor/macroblock black edge line at the top/sides of the frame
+                        effectsList.add(
+                            ScaleAndRotateTransformation.Builder()
+                                .setScale(1.015f, 1.015f)
+                                .build()
+                        )
                         effectsList.add(Presentation.createForWidthAndHeight(targetWidth, targetHeight, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP))
+
+                        if (isFrontCamera) {
+                            effectsList.add(MatrixTransformation { _ ->
+                                Matrix().apply { setScale(-1f, 1f) }
+                            })
+                        }
 
                         // 2. Transparent Watermark Overlay (Exact 1:1 match with output resolution)
                         if (watermarkPngPath != null) {
                             val wmFile = File(watermarkPngPath)
                             if (wmFile.exists()) {
-                                val bitmap = BitmapFactory.decodeFile(watermarkPngPath)
+                                val opts = BitmapFactory.Options().apply {
+                                    inScaled = false
+                                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                                }
+                                val bitmap = BitmapFactory.decodeFile(watermarkPngPath, opts)
                                 if (bitmap != null) {
                                     val finalBitmap = if (bitmap.width != targetWidth || bitmap.height != targetHeight) {
                                         Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)

@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:hdl_cam/core/utils/share_origin.dart';
 import 'package:video_player/video_player.dart';
 import 'package:hdl_cam/core/models/watermarked_photo.dart';
 import 'package:hdl_cam/core/services/locale_service.dart';
@@ -35,7 +34,7 @@ class PhotoViewScreen extends StatefulWidget {
   State<PhotoViewScreen> createState() => _PhotoViewScreenState();
 }
 
-class _PhotoViewScreenState extends State<PhotoViewScreen> {
+class _PhotoViewScreenState extends State<PhotoViewScreen> with SingleTickerProviderStateMixin {
   late List<WatermarkedPhoto> _photos;
   late int _currentIndex;
   late PageController _pageController;
@@ -48,6 +47,12 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
 
   // Photo Zoom State
   bool _canScrollPage = true;
+  int _activePointers = 0;
+  double _currentZoomScale = 1.0;
+  Offset _doubleTapPosition = Offset.zero;
+  late AnimationController _zoomAnimController;
+  Animation<Matrix4>? _zoomAnimation;
+  TransformationController? _animTargetController;
   final Map<int, TransformationController> _transformControllers = {};
   StreamSubscription? _taskCompletedSubscription;
 
@@ -63,6 +68,14 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
     }
     _currentIndex = widget.initialIndex.clamp(0, _photos.isNotEmpty ? _photos.length - 1 : 0);
     _pageController = PageController(initialPage: _currentIndex);
+    _zoomAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(() {
+        if (_zoomAnimation != null && _animTargetController != null) {
+          _animTargetController!.value = _zoomAnimation!.value;
+        }
+      });
 
     if (_photos.isNotEmpty && _photos[_currentIndex].isVideo && !_photos[_currentIndex].isProcessing) {
       _initVideoPlayer(_photos[_currentIndex].path);
@@ -149,9 +162,92 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
     }
   }
 
+  TransformationController _getTransformController(int index) {
+    return _transformControllers.putIfAbsent(index, () {
+      final controller = TransformationController();
+      controller.addListener(() {
+        if (index != _currentIndex || !mounted) return;
+        final double scale = controller.value.storage[0].abs();
+        final bool canScroll = scale <= 1.02 && _activePointers < 2;
+        if ((scale - _currentZoomScale).abs() > 0.01 || canScroll != _canScrollPage) {
+          setState(() {
+            _currentZoomScale = scale;
+            _canScrollPage = canScroll;
+          });
+        }
+      });
+      return controller;
+    });
+  }
+
+  void _animateZoomTo(TransformationController controller, Matrix4 target) {
+    _zoomAnimController.stop();
+    _animTargetController = controller;
+    _zoomAnimation = Matrix4Tween(
+      begin: controller.value,
+      end: target,
+    ).animate(CurvedAnimation(parent: _zoomAnimController, curve: Curves.easeOutCubic));
+    _zoomAnimController.forward(from: 0.0);
+  }
+
+  void _resetCurrentZoom({bool animate = true}) {
+    final controller = _transformControllers[_currentIndex];
+    if (controller == null) return;
+    if (animate) {
+      _animateZoomTo(controller, Matrix4.identity());
+    } else {
+      controller.value = Matrix4.identity();
+    }
+    if (mounted) {
+      setState(() {
+        _currentZoomScale = 1.0;
+        _canScrollPage = _activePointers < 2;
+      });
+    }
+  }
+
+  void _stepZoom(double delta) {
+    final controller = _getTransformController(_currentIndex);
+    final Size screenSize = MediaQuery.of(context).size;
+    final Offset center = Offset(screenSize.width / 2.0, screenSize.height / 2.0);
+    final double currentScale = controller.value.storage[0].abs().clamp(0.5, 10.0);
+    final double nextScale = (currentScale + delta).clamp(1.0, 6.0);
+    if ((nextScale - 1.0).abs() < 0.05) {
+      _animateZoomTo(controller, Matrix4.identity());
+      return;
+    }
+    final double factor = nextScale / currentScale;
+    final Matrix4 nextMatrix = controller.value.clone()
+      ..translate(center.dx, center.dy)
+      ..scale(factor, factor, 1.0)
+      ..translate(-center.dx, -center.dy);
+    _animateZoomTo(controller, nextMatrix);
+  }
+
+  void _handleDoubleTapZoom(int index) {
+    final controller = _getTransformController(index);
+    final double currentScale = controller.value.storage[0].abs();
+    if (currentScale > 1.08) {
+      _animateZoomTo(controller, Matrix4.identity());
+    } else {
+      const double targetScale = 2.6;
+      final Offset pos = _doubleTapPosition;
+      final Matrix4 zoomed = Matrix4.identity()
+        ..translate(-pos.dx * (targetScale - 1.0), -pos.dy * (targetScale - 1.0))
+        ..scale(targetScale, targetScale, 1.0);
+      _animateZoomTo(controller, zoomed);
+    }
+  }
+
   void _onPageChanged(int index) {
+    final prevController = _transformControllers[_currentIndex];
+    if (prevController != null) {
+      prevController.value = Matrix4.identity();
+    }
     setState(() {
       _currentIndex = index;
+      _currentZoomScale = _transformControllers[index]?.value.storage[0].abs() ?? 1.0;
+      _canScrollPage = _currentZoomScale <= 1.02 && _activePointers < 2;
     });
 
     if (_photos.isNotEmpty && _photos[index].isVideo && !_photos[index].isProcessing) {
@@ -170,6 +266,7 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
   void dispose() {
     _taskCompletedSubscription?.cancel();
     _hideControlsTimer?.cancel();
+    _zoomAnimController.dispose();
     _pageController.dispose();
     _videoController?.dispose();
     for (var controller in _transformControllers.values) {
@@ -189,7 +286,6 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
       await Share.shareXFiles(
         [xFile],
         text: photo.isVideo ? 'photo_view.share_video_title'.tr() : 'photo_view.share_photo_title'.tr(),
-        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (e) {
       debugPrint('Error sharing media: $e');
@@ -739,35 +835,119 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
         ),
       ),
 
-      // 2. Body with Horizontal Swipe PageView & Elegant Bottom Footer
+      // 2. Body with Horizontal Swipe PageView, Multi-Touch Zoom Listener & Elegant Bottom Footer
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // Swipeable PageView for sliding left & right between photos/videos
-          PageView.builder(
-            controller: _pageController,
-            physics: _canScrollPage ? const BouncingScrollPhysics() : const NeverScrollableScrollPhysics(),
-            itemCount: _photos.length,
-            onPageChanged: _onPageChanged,
-            itemBuilder: (context, index) {
-              final item = _photos[index];
-              return GestureDetector(
-                onTap: _toggleControls,
-                behavior: HitTestBehavior.opaque,
-                child: item.isVideo && index == _currentIndex
-                    ? _buildVideoPlayerView(
-                        isDark: isDark,
-                        surfaceColor: surfaceColor,
-                        borderColor: borderColor,
-                      )
-                    : _buildPhotoViewer(
-                        item: item,
-                        index: index,
-                        isDark: isDark,
-                      ),
-              );
+          // Listener tracks active touch pointers so 2-finger pinch immediately locks PageView
+          Listener(
+            onPointerDown: (_) {
+              _activePointers++;
+              if (_activePointers >= 2 && _canScrollPage) {
+                setState(() => _canScrollPage = false);
+              }
             },
+            onPointerUp: (_) {
+              _activePointers = (_activePointers - 1).clamp(0, 10);
+              final bool shouldScroll = _activePointers < 2 && _currentZoomScale <= 1.02;
+              if (shouldScroll != _canScrollPage) {
+                setState(() => _canScrollPage = shouldScroll);
+              }
+            },
+            onPointerCancel: (_) {
+              _activePointers = (_activePointers - 1).clamp(0, 10);
+              final bool shouldScroll = _activePointers < 2 && _currentZoomScale <= 1.02;
+              if (shouldScroll != _canScrollPage) {
+                setState(() => _canScrollPage = shouldScroll);
+              }
+            },
+            child: PageView.builder(
+              controller: _pageController,
+              physics: (_canScrollPage && _activePointers < 2)
+                  ? const BouncingScrollPhysics()
+                  : const NeverScrollableScrollPhysics(),
+              itemCount: _photos.length,
+              onPageChanged: _onPageChanged,
+              itemBuilder: (context, index) {
+                final item = _photos[index];
+                if (item.isVideo && index == _currentIndex) {
+                  return GestureDetector(
+                    onTap: _toggleControls,
+                    behavior: HitTestBehavior.opaque,
+                    child: _buildVideoPlayerView(
+                      isDark: isDark,
+                      surfaceColor: surfaceColor,
+                      borderColor: borderColor,
+                    ),
+                  );
+                }
+                return GestureDetector(
+                  onTap: _toggleControls,
+                  onDoubleTapDown: item.isVideo
+                      ? null
+                      : (details) {
+                          _doubleTapPosition = details.localPosition;
+                        },
+                  onDoubleTap: (item.isVideo || item.isProcessing)
+                      ? null
+                      : () => _handleDoubleTapZoom(index),
+                  behavior: HitTestBehavior.opaque,
+                  child: _buildPhotoViewer(
+                    item: item,
+                    index: index,
+                    isDark: isDark,
+                  ),
+                );
+              },
+            ),
           ),
+
+          // Floating Zoom Level & Reset Pill when image is zoomed in
+          if (!photo.isVideo && _currentZoomScale > 1.05)
+            Positioned(
+              bottom: MediaQuery.of(context).padding.bottom + (_showControls ? 86 : 24),
+              left: 0,
+              right: 0,
+              child: Center(
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: () => _resetCurrentZoom(animate: true),
+                    borderRadius: BorderRadius.circular(24),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withOpacity(0.75),
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(color: goldColor.withOpacity(0.8), width: 1.2),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withOpacity(0.3),
+                            blurRadius: 10,
+                            offset: const Offset(0, 3),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.zoom_out_map_rounded, color: goldColor, size: 15),
+                          const SizedBox(width: 6),
+                          Text(
+                            '${_currentZoomScale.toStringAsFixed(1)}x • ${'common.reset_zoom'.tr()}',
+                            style: GoogleFonts.outfit(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
 
           // 3. Clean Elegant Footer
           Positioned(
@@ -940,6 +1120,9 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
     required int index,
     required bool isDark,
   }) {
+    final double topSafePad = MediaQuery.of(context).padding.top + 68.0;
+    final double bottomSafePad = MediaQuery.of(context).padding.bottom + 88.0;
+
     if (item.isVideo) {
       if (!item.hasThumbnail) {
         VideoWatermarkService.getVideoThumbnail(item.path).then((thumb) {
@@ -954,13 +1137,12 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
 
       return Center(
         child: Padding(
-          padding: const EdgeInsets.only(top: 60, bottom: 90, left: 8, right: 8),
+          padding: EdgeInsets.only(top: topSafePad, bottom: bottomSafePad, left: 8, right: 8),
           child: Stack(
             alignment: Alignment.center,
             children: [
               Container(
                 decoration: BoxDecoration(
-                  color: Colors.black,
                   borderRadius: BorderRadius.circular(16),
                   boxShadow: isDark
                       ? []
@@ -972,22 +1154,24 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
                           ),
                         ],
                 ),
-                clipBehavior: Clip.antiAlias,
-                child: thumbFile != null
-                    ? Image.file(
-                        thumbFile,
-                        fit: BoxFit.contain,
-                        errorBuilder: (context, error, stackTrace) => Container(
-                          color: Colors.black,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: thumbFile != null
+                      ? Image.file(
+                          thumbFile,
+                          fit: BoxFit.contain,
+                          errorBuilder: (context, error, stackTrace) => Container(
+                            color: Colors.black87,
+                            alignment: Alignment.center,
+                            child: const Icon(Icons.videocam_rounded, color: Colors.white54, size: 48),
+                          ),
+                        )
+                      : Container(
+                          color: Colors.black87,
                           alignment: Alignment.center,
                           child: const Icon(Icons.videocam_rounded, color: Colors.white54, size: 48),
                         ),
-                      )
-                    : Container(
-                        color: Colors.black,
-                        alignment: Alignment.center,
-                        child: const Icon(Icons.videocam_rounded, color: Colors.white54, size: 48),
-                      ),
+                ),
               ),
               // Play button overlay
               Container(
@@ -1053,7 +1237,7 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
         children: [
           Center(
             child: Padding(
-              padding: const EdgeInsets.only(top: 70, bottom: 90, left: 8, right: 8),
+              padding: EdgeInsets.only(top: topSafePad, bottom: bottomSafePad, left: 8, right: 8),
               child: imageWidget,
             ),
           ),
@@ -1062,40 +1246,44 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
       );
     }
 
+    final transformController = _getTransformController(index);
+    final bool itemZoomed = transformController.value.storage[0].abs() > 1.02;
+
     if (isLong) {
-      return SingleChildScrollView(
-        physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.only(top: 80, bottom: 90),
+      return SizedBox.expand(
         child: InteractiveViewer(
+          transformationController: transformController,
           minScale: 1.0,
-          maxScale: 4.0,
-          child: imageWidget,
+          maxScale: 6.0,
+          panEnabled: true,
+          scaleEnabled: true,
+          clipBehavior: Clip.none,
+          boundaryMargin: const EdgeInsets.all(80),
+          child: SingleChildScrollView(
+            physics: (_activePointers >= 2 || itemZoomed)
+                ? const NeverScrollableScrollPhysics()
+                : const BouncingScrollPhysics(),
+            padding: EdgeInsets.only(top: topSafePad, bottom: bottomSafePad, left: 8, right: 8),
+            child: imageWidget,
+          ),
         ),
       );
     }
 
-    final transformController = _transformControllers.putIfAbsent(index, () {
-      final controller = TransformationController();
-      controller.addListener(() {
-        final scale = controller.value.getMaxScaleOnAxis();
-        final canScroll = scale <= 1.05;
-        if (canScroll != _canScrollPage && mounted) {
-          setState(() {
-            _canScrollPage = canScroll;
-          });
-        }
-      });
-      return controller;
-    });
-
-    return Center(
+    return SizedBox.expand(
       child: InteractiveViewer(
         transformationController: transformController,
-        minScale: 0.5,
-        maxScale: 5.0,
-        child: Padding(
-          padding: const EdgeInsets.only(top: 70, bottom: 90, left: 8, right: 8),
-          child: imageWidget,
+        minScale: 1.0,
+        maxScale: 6.0,
+        panEnabled: true,
+        scaleEnabled: true,
+        clipBehavior: Clip.none,
+        boundaryMargin: const EdgeInsets.all(80),
+        child: Center(
+          child: Padding(
+            padding: EdgeInsets.only(top: topSafePad, bottom: bottomSafePad, left: 8, right: 8),
+            child: imageWidget,
+          ),
         ),
       ),
     );
@@ -1107,6 +1295,8 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
     required Color borderColor,
   }) {
     final photo = _currentPhoto;
+    final double topSafePad = MediaQuery.of(context).padding.top + 68.0;
+    final double bottomSafePad = MediaQuery.of(context).padding.bottom + 96.0;
 
     if (photo != null && photo.isProcessing) {
       final String? thumbPath = photo.previewPath ?? (photo.hasThumbnail ? photo.thumbnailPath : null);
@@ -1117,7 +1307,7 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
           if (thumbFile != null)
             Center(
               child: Padding(
-                padding: const EdgeInsets.only(top: 60, bottom: 90, left: 8, right: 8),
+                padding: EdgeInsets.only(top: topSafePad, bottom: bottomSafePad, left: 8, right: 8),
                 child: Image.file(
                   thumbFile,
                   fit: BoxFit.contain,
@@ -1138,14 +1328,20 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
         children: [
           if (thumbFile != null)
             Center(
-              child: Image.file(
-                thumbFile,
-                fit: BoxFit.contain,
-                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+              child: Padding(
+                padding: EdgeInsets.only(top: topSafePad, bottom: bottomSafePad, left: 8, right: 8),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: Image.file(
+                    thumbFile,
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
+                ),
               ),
             ),
           Container(
-            color: Colors.black87,
+            color: Colors.black54,
             child: const Center(
               child: CircularProgressIndicator(color: AppTheme.primaryRed),
             ),
@@ -1155,19 +1351,24 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
     }
 
     final isPlaying = _videoController!.value.isPlaying;
+    final Size vidSize = _videoController!.value.size;
+    final double vidW = vidSize.width > 0 ? vidSize.width : 1080.0;
+    final double vidH = vidSize.height > 0 ? vidSize.height : 1920.0;
+    final double aspect = _videoController!.value.aspectRatio > 0
+        ? _videoController!.value.aspectRatio
+        : (vidW / vidH);
 
     return Stack(
       alignment: Alignment.center,
       children: [
-        // Center Video Canvas
+        // Center Video Canvas (No black backing container outside ClipRRect + micro-overscan to eliminate top black edge line)
         Center(
           child: Padding(
-            padding: const EdgeInsets.only(top: 60, bottom: 90, left: 8, right: 8),
+            padding: EdgeInsets.only(top: topSafePad, bottom: bottomSafePad, left: 8, right: 8),
             child: AspectRatio(
-              aspectRatio: _videoController!.value.aspectRatio,
+              aspectRatio: aspect,
               child: Container(
                 decoration: BoxDecoration(
-                  color: Colors.black,
                   borderRadius: BorderRadius.circular(16),
                   boxShadow: isDark
                       ? []
@@ -1179,8 +1380,21 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
                           ),
                         ],
                 ),
-                clipBehavior: Clip.antiAlias,
-                child: VideoPlayer(_videoController!),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: FittedBox(
+                    fit: BoxFit.cover,
+                    clipBehavior: Clip.hardEdge,
+                    child: SizedBox(
+                      width: vidW,
+                      height: vidH,
+                      child: Transform.scale(
+                        scale: 1.006,
+                        child: VideoPlayer(_videoController!),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           ),
@@ -1303,12 +1517,61 @@ class _PhotoViewScreenState extends State<PhotoViewScreen> {
               ),
             ),
 
-            // Slide Hint Icon
-            Icon(
-              Icons.swipe_rounded,
-              size: 20,
-              color: textSecondary.withOpacity(0.6),
-            ),
+            // Quick Zoom Out / Zoom In Controls
+            if (!photo.isProcessing)
+              Container(
+                decoration: BoxDecoration(
+                  color: isDark ? Colors.white.withOpacity(0.07) : Colors.black.withOpacity(0.05),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: borderColor),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _currentZoomScale > 1.02 ? () => _stepZoom(-0.8) : null,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        child: Icon(
+                          Icons.zoom_out_rounded,
+                          size: 18,
+                          color: _currentZoomScale > 1.02 ? textPrimary : textSecondary.withOpacity(0.35),
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _currentZoomScale > 1.02
+                          ? () => _resetCurrentZoom(animate: true)
+                          : () => _stepZoom(1.0),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                        child: Text(
+                          '${_currentZoomScale.toStringAsFixed(1)}x',
+                          style: GoogleFonts.outfit(
+                            color: _currentZoomScale > 1.05 ? goldColor : textSecondary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _currentZoomScale < 5.95 ? () => _stepZoom(0.8) : null,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        child: Icon(
+                          Icons.zoom_in_rounded,
+                          size: 18,
+                          color: _currentZoomScale < 5.95 ? textPrimary : textSecondary.withOpacity(0.35),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
           ],
         ),
       ),

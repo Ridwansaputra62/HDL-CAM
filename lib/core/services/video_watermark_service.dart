@@ -25,6 +25,7 @@ class VideoWatermarkService {
     bool isWatermarkVisible = true,
     bool saveToPublicGallery = true,
     int orientationDegrees = 0,
+    bool isFrontCamera = false,
   }) async {
     File? watermarkPngFile;
     try {
@@ -72,14 +73,14 @@ class VideoWatermarkService {
         cropH = videoW / effectiveRatio;
       }
 
-      // Hardware encoders require even pixel dimensions & optimal 1080p width for instant processing
-      if (cropW > 1080.0) {
-        final double factor = 1080.0 / cropW;
-        cropW = 1080.0;
+      // Hardware H.264 encoders require 16-pixel macroblock alignment to prevent monochrome edge artifacts
+      if (cropW > 1072.0) {
+        final double factor = 1072.0 / cropW;
+        cropW = 1072.0;
         cropH = cropH * factor;
       }
-      final int targetWidth = ((cropW / 2.0).round() * 2).toInt();
-      final int targetHeight = ((cropH / 2.0).round() * 2).toInt();
+      final int targetWidth = ((cropW / 16.0).round() * 16).clamp(16, 1072).toInt();
+      final int targetHeight = ((cropH / 16.0).round() * 16).clamp(16, 1920).toInt();
 
       // 3. Generate exact transparent watermark PNG with 1:1 scale relative to viewfinder matching photo
       if (isWatermarkVisible) {
@@ -101,24 +102,81 @@ class VideoWatermarkService {
 
       debugPrint('Processing video watermark: input=${inputVideoFile.path}, output=$targetOutputPath, targetSize=${targetWidth}x$targetHeight');
 
-      // Call native AndroidX Media3 Transformer pipeline
-      final String? resultPath = await _channel.invokeMethod<String>('applyVideoWatermark', {
-        'inputPath': inputVideoFile.path,
-        'outputPath': targetOutputPath,
-        'watermarkPngPath': watermarkPngFile?.path,
-        'targetAspectRatio': targetAspectRatio,
-        'targetWidth': targetWidth,
-        'targetHeight': targetHeight,
-        'viewfinderWidth': viewfinderWidth > 0 ? viewfinderWidth : 390.0,
-        'locationText': locationText,
-        'logoAssetPath': logoAssetPath,
-        'isWatermarkVisible': isWatermarkVisible,
-      });
+      // Call native AndroidX Media3 Transformer pipeline (with FFmpegKit cross-platform fallback)
+      File? savedVideo;
+      try {
+        final String? resultPath = await _channel.invokeMethod<String>('applyVideoWatermark', {
+          'inputPath': inputVideoFile.path,
+          'outputPath': targetOutputPath,
+          'watermarkPngPath': watermarkPngFile?.path,
+          'targetAspectRatio': targetAspectRatio,
+          'targetWidth': targetWidth,
+          'targetHeight': targetHeight,
+          'viewfinderWidth': viewfinderWidth > 0 ? viewfinderWidth : 390.0,
+          'locationText': locationText,
+          'logoAssetPath': logoAssetPath,
+          'isWatermarkVisible': isWatermarkVisible,
+          'isFrontCamera': isFrontCamera,
+        });
+        final String finalPath = resultPath ?? targetOutputPath;
+        final File candidate = File(finalPath);
+        if (candidate.existsSync() && candidate.lengthSync() > 1000) {
+          savedVideo = candidate;
+        }
+      } catch (nativeErr) {
+        debugPrint('Native applyVideoWatermark unavailable or failed ($nativeErr), trying FFmpegKit...');
+      }
 
-      final String finalPath = resultPath ?? targetOutputPath;
-      final File savedVideo = File(finalPath);
+      if (savedVideo == null) {
+        final int overscanW = (((targetWidth * 1.015) / 2.0).ceil() * 2);
+        final int overscanH = (((targetHeight * 1.015) / 2.0).ceil() * 2);
+        final String flipPrefix = isFrontCamera ? 'hflip,' : '';
+        final List<String> ffArgs = ['-i', inputVideoFile.path];
+        if (watermarkPngFile != null && watermarkPngFile.existsSync()) {
+          ffArgs.addAll([
+            '-i',
+            watermarkPngFile.path,
+            '-filter_complex',
+            '[0:v]${flipPrefix}scale=$overscanW:$overscanH:force_original_aspect_ratio=increase,crop=$targetWidth:$targetHeight[cropped];[cropped][1:v]overlay=0:0[outv]',
+            '-map',
+            '[outv]',
+            '-map',
+            '0:a?',
+          ]);
+        } else {
+          ffArgs.addAll([
+            '-vf',
+            '${flipPrefix}scale=$overscanW:$overscanH:force_original_aspect_ratio=increase,crop=$targetWidth:$targetHeight',
+          ]);
+        }
+        ffArgs.addAll([
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          '23',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          '-y',
+          targetOutputPath,
+        ]);
+        final ffSession = await FFmpegKit.executeWithArguments(ffArgs);
+        final ffCode = await ffSession.getReturnCode();
+        final File candidate = File(targetOutputPath);
+        if (ReturnCode.isSuccess(ffCode) && candidate.existsSync() && candidate.lengthSync() > 1000) {
+          savedVideo = candidate;
+          await getVideoThumbnail(savedVideo.path, forceRegenerate: true);
+        }
+      }
 
-      if (!savedVideo.existsSync()) {
+      if (savedVideo == null || !savedVideo.existsSync()) {
         throw Exception('Transformed video file was not created');
       }
 
@@ -383,43 +441,57 @@ class VideoWatermarkService {
       // Base solid canvas matching collage dimensions & duration
       filter.write('color=c=$canvasColor:s=${collageWidth}x$collageHeight:d=$durationStr[base];');
 
-      // Scale, crop, and normalize PTS for each video slot
+      // Scale, crop, and normalize PTS for each video slot.
+      // Slightly over-bleed each video under the opaque PNG frame by 2px on every side
+      // so there is NEVER any black gap or black line at the top/edges of a slot.
+      final List<int> placedX = [];
+      final List<int> placedY = [];
+
       for (int i = 0; i < slots.length; i++) {
         final slot = slots[i];
+        final double rawX = (slot['slotX'] as num).toDouble();
+        final double rawY = (slot['slotY'] as num).toDouble();
         final double slotW = (slot['slotWidth'] as num).toDouble();
         final double slotH = (slot['slotHeight'] as num).toDouble();
-        final int sw = ((slotW / 2.0).round() * 2).clamp(16, collageWidth);
-        final int sh = ((slotH / 2.0).round() * 2).clamp(16, collageHeight);
 
-        // Pre-create a solid black backing for this video slot so it NEVER flashes white under any circumstance
-        filter.write('color=c=black:s=${sw}x$sh:d=$durationStr[sbg$i];');
+        final int vx = (((rawX.floor() - 2) ~/ 2) * 2).clamp(0, (collageWidth - 16).clamp(0, collageWidth));
+        final int vy = (((rawY.floor() - 2) ~/ 2) * 2).clamp(0, (collageHeight - 16).clamp(0, collageHeight));
+        final int maxW = (collageWidth - vx).clamp(16, collageWidth);
+        final int maxH = (collageHeight - vy).clamp(16, collageHeight);
+        final int sw = ((((rawX + slotW).ceil() + 2 - vx + 1) ~/ 2) * 2).clamp(16, maxW);
+        final int sh = ((((rawY + slotH).ceil() + 2 - vy + 1) ~/ 2) * 2).clamp(16, maxH);
+
+        placedX.add(vx);
+        placedY.add(vy);
+
+        // Backing matches canvas theme color instead of black so no black line can ever show through
+        filter.write('color=c=$canvasColor:s=${sw}x$sh:d=$durationStr[sbg$i];');
 
         final double cScale = (slot['cropScale'] as num?)?.toDouble() ?? 1.0;
         final double cOffX = (slot['cropOffsetX'] as num?)?.toDouble() ?? 0.0;
         final double cOffY = (slot['cropOffsetY'] as num?)?.toDouble() ?? 0.0;
 
         if (cScale > 1.05 || cOffX.abs() > 0.05 || cOffY.abs() > 0.05) {
-          final int scaleW = ((sw * cScale / 2.0).round() * 2).clamp(sw, collageWidth * 3);
-          final int scaleH = ((sh * cScale / 2.0).round() * 2).clamp(sh, collageHeight * 3);
+          final int scaleW = ((sw * cScale / 2.0).round() * 2).clamp(sw + 4, collageWidth * 3);
+          final int scaleH = ((sh * cScale / 2.0).round() * 2).clamp(sh + 4, collageHeight * 3);
           final double fx = ((cOffX + 1.0) / 2.0).clamp(0.0, 1.0);
           final double fy = ((cOffY + 1.0) / 2.0).clamp(0.0, 1.0);
           filter.write('[$i:v]setpts=PTS-STARTPTS,scale=$scaleW:$scaleH:force_original_aspect_ratio=increase,scale=trunc(iw/2)*2:trunc(ih/2)*2,crop=$sw:$sh:trunc((in_w-out_w)*$fx/2)*2:trunc((in_h-out_h)*$fy/2)*2[v$i];');
         } else {
-          filter.write('[$i:v]setpts=PTS-STARTPTS,scale=$sw:$sh:force_original_aspect_ratio=increase,scale=trunc(iw/2)*2:trunc(ih/2)*2,crop=$sw:$sh[v$i];');
+          final int overW = sw + 4;
+          final int overH = sh + 4;
+          filter.write('[$i:v]setpts=PTS-STARTPTS,scale=$overW:$overH:force_original_aspect_ratio=increase,scale=trunc(iw/2)*2:trunc(ih/2)*2,crop=$sw:$sh[v$i];');
         }
       }
 
-      // Overlay videos sequentially onto base canvas with solid black backing beneath each slot
+      // Overlay videos sequentially onto base canvas
       for (int i = 0; i < slots.length; i++) {
-        final slot = slots[i];
-        final int sx = (((slot['slotX'] as num).round() / 2.0).round() * 2).clamp(0, collageWidth);
-        final int sy = (((slot['slotY'] as num).round() / 2.0).round() * 2).clamp(0, collageHeight);
+        final int sx = placedX[i];
+        final int sy = placedY[i];
         final String prevBg = i == 0 ? 'base' : 'bg${i - 1}';
         final String slotBg = 'sbg_placed$i';
         final String nextBg = 'bg$i';
-        // First place solid black slot backing
         filter.write('[$prevBg][sbg$i]overlay=x=$sx:y=$sy:shortest=1[$slotBg];');
-        // Then place video on top of the black slot backing
         filter.write('[$slotBg][v$i]overlay=x=$sx:y=$sy:shortest=1:eof_action=repeat[$nextBg];');
       }
 

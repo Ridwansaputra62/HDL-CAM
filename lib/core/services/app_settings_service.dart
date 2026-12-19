@@ -35,9 +35,32 @@ class AppSettingsService {
   static const String _keyCustomLogoOffsetX = 'hdl_custom_logo_offset_x';
   static const String _keyCustomLogoOffsetY = 'hdl_custom_logo_offset_y';
   static const String _keyCachedAddress = 'cached_location_address';
+  static const String _keyCachedAddressLocale = 'cached_location_locale';
   static const String _keyCachedCity = 'cached_location_city';
   static const String _keyCachedLat = 'cached_location_lat';
   static const String _keyCachedLng = 'cached_location_lng';
+
+  static const String _keyCameraFilter = 'hdl_camera_filter';
+  static const String _keyCameraExposure = 'hdl_camera_exposure';
+  static const String _keyCameraFlashMode = 'hdl_camera_flash_mode';
+  static const String _keyCameraCaptureMode = 'hdl_camera_capture_mode';
+  static const String _keyCameraLensIsFront = 'hdl_camera_lens_is_front';
+  static const String _keyCameraZoom = 'hdl_camera_zoom';
+
+  static const String _keyCollageShowFooter = 'hdl_collage_show_footer';
+  static const String _keyCollageTitleText = 'hdl_collage_title_text';
+  static const String _keyCollageSubtitleText = 'hdl_collage_subtitle_text';
+  static const String _keyCollageDescriptionText = 'hdl_collage_description_text';
+  static const String _keyCollageTitleFontSize = 'hdl_collage_title_font_size';
+  static const String _keyCollageSubtitleFontSize = 'hdl_collage_subtitle_font_size';
+  static const String _keyCollageDescriptionFontSize = 'hdl_collage_description_font_size';
+
+  static const String _keyTemplateTitleText = 'hdl_template_title_text';
+  static const String _keyTemplateSubtitleText = 'hdl_template_subtitle_text';
+  static const String _keyTemplateDescriptionText = 'hdl_template_description_text';
+  static const String _keyTemplateTitleFontSize = 'hdl_template_title_font_size';
+  static const String _keyTemplateSubtitleFontSize = 'hdl_template_subtitle_font_size';
+  static const String _keyTemplateDescriptionFontSize = 'hdl_template_description_font_size';
 
   // Default application settings:
   // In General mode: only Logo HDL 2 and Panda 2 exist. Default is Logo HDL 2.
@@ -73,7 +96,7 @@ class AppSettingsService {
   static bool _initialized = false;
 
   static String _watermarkLogo = defaultWatermarkLogo;
-  static bool _watermarkVisible = true;
+  static bool _watermarkVisible = false;
 
   static String _collageTemplate = defaultCollageTemplate;
   static String _collageSizeMode = defaultCollageSizeMode;
@@ -99,9 +122,32 @@ class AppSettingsService {
   static double _customLogoOffsetX = 0.0;
   static double _customLogoOffsetY = 0.0;
   static String _cachedAddress = defaultAddress;
+  static String _cachedAddressLocale = 'id';
   static String _cachedCity = defaultCity;
   static double _cachedLat = defaultLat;
   static double _cachedLng = defaultLng;
+
+  static String _cameraFilter = 'original';
+  static double _cameraExposure = 0.0;
+  static String _cameraFlashMode = 'off';
+  static String _cameraCaptureMode = 'FOTO';
+  static bool _cameraLensIsFront = false;
+  static double _cameraZoom = 1.0;
+
+  static bool _collageShowFooter = true;
+  static String _collageTitleText = '';
+  static String _collageSubtitleText = '';
+  static String _collageDescriptionText = '';
+  static double _collageTitleFontSize = 75.0;
+  static double _collageSubtitleFontSize = 48.0;
+  static double _collageDescriptionFontSize = 34.0;
+
+  static String _templateTitleText = '';
+  static String _templateSubtitleText = '';
+  static String _templateDescriptionText = '';
+  static double _templateTitleFontSize = 75.0;
+  static double _templateSubtitleFontSize = 48.0;
+  static double _templateDescriptionFontSize = 34.0;
 
   /// Initializes SharedPreferences and loads saved settings into fast in-memory variables.
   static Future<void> init() async {
@@ -113,10 +159,12 @@ class AppSettingsService {
 
       if (BrandAssetService.isActivated && serverLogo.isNotEmpty) {
         // Official server logo is installed/downloaded in HDL-STORE mode
-        if (savedLogo.isEmpty ||
-            savedLogo.contains('default_logo') ||
-            savedLogo.contains('hdl_logo_1') ||
-            (!savedLogo.startsWith('assets/') && !File(savedLogo).existsSync())) {
+        final bool hasSavedKey = _prefs?.containsKey(_keyWatermarkLogo) ?? false;
+        final bool isExplicitNone = hasSavedKey && savedLogo.isEmpty;
+        if (!isExplicitNone &&
+            (savedLogo.isEmpty ||
+                savedLogo.contains('default_logo') ||
+                (!savedLogo.startsWith('assets/') && !File(savedLogo).existsSync()))) {
           savedLogo = serverLogo;
           _prefs?.setString(_keyWatermarkLogo, serverLogo);
         }
@@ -137,7 +185,7 @@ class AppSettingsService {
         }
       }
       _watermarkLogo = savedLogo;
-      _watermarkVisible = _prefs?.getBool(_keyWatermarkVisible) ?? true;
+      _watermarkVisible = _prefs?.getBool(_keyWatermarkVisible) ?? false;
 
       _collageTemplate = _prefs?.getString(_keyCollageTemplate) ?? defaultCollageTemplate;
       _collageSizeMode = _prefs?.getString(_keyCollageSizeMode) ?? defaultCollageSizeMode;
@@ -191,9 +239,32 @@ class AppSettingsService {
       _customLogoOffsetX = _prefs?.getDouble(_keyCustomLogoOffsetX) ?? 0.0;
       _customLogoOffsetY = _prefs?.getDouble(_keyCustomLogoOffsetY) ?? 0.0;
       _cachedAddress = _prefs?.getString(_keyCachedAddress) ?? defaultAddress;
+      _cachedAddressLocale = _prefs?.getString(_keyCachedAddressLocale) ?? 'id';
       _cachedCity = _prefs?.getString(_keyCachedCity) ?? defaultCity;
       _cachedLat = _prefs?.getDouble(_keyCachedLat) ?? defaultLat;
       _cachedLng = _prefs?.getDouble(_keyCachedLng) ?? defaultLng;
+
+      _cameraFilter = _prefs?.getString(_keyCameraFilter) ?? 'original';
+      _cameraExposure = _prefs?.getDouble(_keyCameraExposure) ?? 0.0;
+      _cameraFlashMode = _prefs?.getString(_keyCameraFlashMode) ?? 'off';
+      _cameraCaptureMode = _prefs?.getString(_keyCameraCaptureMode) ?? 'FOTO';
+      _cameraLensIsFront = _prefs?.getBool(_keyCameraLensIsFront) ?? false;
+      _cameraZoom = _prefs?.getDouble(_keyCameraZoom) ?? 1.0;
+
+      _collageShowFooter = _prefs?.getBool(_keyCollageShowFooter) ?? true;
+      _collageTitleText = _prefs?.getString(_keyCollageTitleText) ?? '';
+      _collageSubtitleText = _prefs?.getString(_keyCollageSubtitleText) ?? '';
+      _collageDescriptionText = _prefs?.getString(_keyCollageDescriptionText) ?? '';
+      _collageTitleFontSize = _prefs?.getDouble(_keyCollageTitleFontSize) ?? 75.0;
+      _collageSubtitleFontSize = _prefs?.getDouble(_keyCollageSubtitleFontSize) ?? 48.0;
+      _collageDescriptionFontSize = _prefs?.getDouble(_keyCollageDescriptionFontSize) ?? 34.0;
+
+      _templateTitleText = _prefs?.getString(_keyTemplateTitleText) ?? '';
+      _templateSubtitleText = _prefs?.getString(_keyTemplateSubtitleText) ?? '';
+      _templateDescriptionText = _prefs?.getString(_keyTemplateDescriptionText) ?? '';
+      _templateTitleFontSize = _prefs?.getDouble(_keyTemplateTitleFontSize) ?? 75.0;
+      _templateSubtitleFontSize = _prefs?.getDouble(_keyTemplateSubtitleFontSize) ?? 48.0;
+      _templateDescriptionFontSize = _prefs?.getDouble(_keyTemplateDescriptionFontSize) ?? 34.0;
 
       if (_prefs?.getBool('hdl_logo_defaults_v11') != true) {
         _prefs?.setDouble('watermark_time_scale', 0.95);
@@ -222,10 +293,210 @@ class AppSettingsService {
         _prefs?.setString('camera_aspect_ratio_mode', '4:3');
         _prefs?.setBool('hdl_logo_defaults_v11', true);
       }
+      if (_prefs?.getBool('hdl_default_aspect_4_3_v2') != true) {
+        _prefs?.setString('camera_aspect_ratio_mode', '4:3');
+        _prefs?.setBool('hdl_default_aspect_4_3_v2', true);
+      }
       _initialized = true;
     } catch (e) {
       debugPrint('AppSettingsService init error: $e');
     }
+  }
+
+  // ─── Camera Filter, Exposure, Flash, Capture Mode, Lens & Zoom ──────────────
+  static String get cameraFilter => _cameraFilter;
+  static double get cameraExposure => _cameraExposure;
+  static String get cameraFlashMode => _cameraFlashMode;
+  static String get cameraCaptureMode => _cameraCaptureMode;
+  static bool get cameraLensIsFront => _cameraLensIsFront;
+  static double get cameraZoom => _cameraZoom;
+
+  static Future<void> setCameraFilter(String val) async {
+    if (_cameraFilter == val) return;
+    _cameraFilter = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyCameraFilter, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCameraExposure(double val) async {
+    if (_cameraExposure == val) return;
+    _cameraExposure = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyCameraExposure, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCameraFlashMode(String val) async {
+    if (_cameraFlashMode == val) return;
+    _cameraFlashMode = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyCameraFlashMode, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCameraCaptureMode(String val) async {
+    if (_cameraCaptureMode == val) return;
+    _cameraCaptureMode = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyCameraCaptureMode, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCameraLensIsFront(bool val) async {
+    if (_cameraLensIsFront == val) return;
+    _cameraLensIsFront = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setBool(_keyCameraLensIsFront, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCameraZoom(double val) async {
+    if ((_cameraZoom - val).abs() < 0.01) return;
+    _cameraZoom = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyCameraZoom, val);
+    } catch (_) {}
+  }
+
+  // ─── Collage Extended Persistence ──────────────────────────────────────────
+  static bool get collageShowFooter => _collageShowFooter;
+  static String get collageTitleText => _collageTitleText;
+  static String get collageSubtitleText => _collageSubtitleText;
+  static String get collageDescriptionText => _collageDescriptionText;
+  static double get collageTitleFontSize => _collageTitleFontSize;
+  static double get collageSubtitleFontSize => _collageSubtitleFontSize;
+  static double get collageDescriptionFontSize => _collageDescriptionFontSize;
+
+  static Future<void> setCollageShowFooter(bool val) async {
+    if (_collageShowFooter == val) return;
+    _collageShowFooter = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setBool(_keyCollageShowFooter, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCollageTitleText(String val) async {
+    if (_collageTitleText == val) return;
+    _collageTitleText = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyCollageTitleText, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCollageSubtitleText(String val) async {
+    if (_collageSubtitleText == val) return;
+    _collageSubtitleText = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyCollageSubtitleText, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCollageDescriptionText(String val) async {
+    if (_collageDescriptionText == val) return;
+    _collageDescriptionText = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyCollageDescriptionText, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCollageTitleFontSize(double val) async {
+    if (_collageTitleFontSize == val) return;
+    _collageTitleFontSize = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyCollageTitleFontSize, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCollageSubtitleFontSize(double val) async {
+    if (_collageSubtitleFontSize == val) return;
+    _collageSubtitleFontSize = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyCollageSubtitleFontSize, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setCollageDescriptionFontSize(double val) async {
+    if (_collageDescriptionFontSize == val) return;
+    _collageDescriptionFontSize = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyCollageDescriptionFontSize, val);
+    } catch (_) {}
+  }
+
+  // ─── Template Extended Persistence ─────────────────────────────────────────
+  static String get templateTitleText => _templateTitleText;
+  static String get templateSubtitleText => _templateSubtitleText;
+  static String get templateDescriptionText => _templateDescriptionText;
+  static double get templateTitleFontSize => _templateTitleFontSize;
+  static double get templateSubtitleFontSize => _templateSubtitleFontSize;
+  static double get templateDescriptionFontSize => _templateDescriptionFontSize;
+
+  static Future<void> setTemplateTitleText(String val) async {
+    if (_templateTitleText == val) return;
+    _templateTitleText = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyTemplateTitleText, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setTemplateSubtitleText(String val) async {
+    if (_templateSubtitleText == val) return;
+    _templateSubtitleText = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyTemplateSubtitleText, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setTemplateDescriptionText(String val) async {
+    if (_templateDescriptionText == val) return;
+    _templateDescriptionText = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(_keyTemplateDescriptionText, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setTemplateTitleFontSize(double val) async {
+    if (_templateTitleFontSize == val) return;
+    _templateTitleFontSize = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyTemplateTitleFontSize, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setTemplateSubtitleFontSize(double val) async {
+    if (_templateSubtitleFontSize == val) return;
+    _templateSubtitleFontSize = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyTemplateSubtitleFontSize, val);
+    } catch (_) {}
+  }
+
+  static Future<void> setTemplateDescriptionFontSize(double val) async {
+    if (_templateDescriptionFontSize == val) return;
+    _templateDescriptionFontSize = val;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setDouble(_keyTemplateDescriptionFontSize, val);
+    } catch (_) {}
   }
 
   // ─── Camera Aspect Ratio ──────────────────────────────────────────────────
@@ -238,10 +509,22 @@ class AppSettingsService {
     } catch (_) {}
   }
 
+  static bool get isExplicitNoLogo =>
+      _prefs != null && _prefs!.containsKey(_keyWatermarkLogo) && _watermarkLogo.isEmpty;
+
   // ─── Watermark Logo ────────────────────────────────────────────────────────
   static String get watermarkLogo {
     if (!BrandAssetService.isActivated) {
       return '';
+    }
+    // Preserve explicit "No Logo" ('') choice if user explicitly saved it in HDL-STORE mode
+    if (isExplicitNoLogo) {
+      return '';
+    }
+    if (_watermarkLogo.isNotEmpty &&
+        !_watermarkLogo.contains('default_logo') &&
+        (_watermarkLogo.startsWith('assets/') || File(_watermarkLogo).existsSync())) {
+      return _watermarkLogo;
     }
     final serverLogo = BrandAssetService.activeWatermarkLogo;
     if (serverLogo.isNotEmpty) {
@@ -610,6 +893,7 @@ class AppSettingsService {
 
   // ─── Cached Location ────────────────────────────────────────────────────────
   static String get cachedAddress => _cachedAddress;
+  static String get cachedAddressLocale => _cachedAddressLocale;
   static String get cachedCity => _cachedCity;
   static double get cachedLat => _cachedLat;
   static double get cachedLng => _cachedLng;
@@ -619,14 +903,17 @@ class AppSettingsService {
     required String city,
     required double lat,
     required double lng,
+    String localeCode = 'id',
   }) async {
     _cachedAddress = address;
+    _cachedAddressLocale = localeCode;
     _cachedCity = city;
     _cachedLat = lat;
     _cachedLng = lng;
     try {
       final prefs = _prefs ?? await SharedPreferences.getInstance();
       await prefs.setString(_keyCachedAddress, address);
+      await prefs.setString(_keyCachedAddressLocale, localeCode);
       await prefs.setString(_keyCachedCity, city);
       await prefs.setDouble(_keyCachedLat, lat);
       await prefs.setDouble(_keyCachedLng, lng);

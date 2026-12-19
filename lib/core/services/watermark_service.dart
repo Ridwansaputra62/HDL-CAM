@@ -1,4 +1,5 @@
 import 'package:hdl_cam/core/services/app_settings_service.dart';
+import 'package:hdl_cam/core/services/brand_asset_service.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
@@ -15,6 +16,84 @@ import 'package:hdl_cam/core/services/locale_service.dart';
 class WatermarkService {
   static final Map<String, Uint8List> _logoBytesCache = {};
 
+  static const double storeHiCornerMargin = 16.0;
+  static const double storeHiCornerHeight = 44.0;
+  static const double storeHiCornerMaxWidth = 108.0;
+
+  /// Monochrome neutral gray + 42% opacity matrix for elegant top-right Hi stamp in HDL-STORE mode.
+  static const List<double> storeHiCornerColorMatrix = <double>[
+    0.306, 0.486, 0.108, 0.0, 0.0,
+    0.306, 0.486, 0.108, 0.0, 0.0,
+    0.306, 0.486, 0.108, 0.0, 0.0,
+    0.0,   0.0,   0.0,   0.42, 0.0,
+  ];
+
+  /// Clears cached logo bytes so newly downloaded brand assets are used immediately.
+  static void clearLogoCache() {
+    _logoBytesCache.clear();
+  }
+
+  /// Decodes a logo from local file or bundled asset, using an in-memory byte cache.
+  static Future<ui.Image?> _loadLogoImage(String path) async {
+    if (path.isEmpty) return null;
+    try {
+      Uint8List? logoBytes = _logoBytesCache[path];
+      if (logoBytes == null) {
+        final file = File(path);
+        if (file.existsSync()) {
+          logoBytes = await file.readAsBytes();
+        } else {
+          final ByteData logoData = await rootBundle.load(path);
+          logoBytes = logoData.buffer.asUint8List();
+        }
+        _logoBytesCache[path] = logoBytes;
+      }
+      final ui.Codec logoCodec = await ui.instantiateImageCodec(logoBytes);
+      final ui.FrameInfo logoFrame = await logoCodec.getNextFrame();
+      return logoFrame.image;
+    } catch (e) {
+      debugPrint('Logo load error ($path): $e');
+      return null;
+    }
+  }
+
+  /// Draws the semi-transparent monochrome gray Hi stamp at the top-right corner of the frame.
+  static Future<void> _drawStoreCornerHiLogo(
+    Canvas canvas,
+    double outW,
+    double scale,
+    String hiLogoPath,
+  ) async {
+    final ui.Image? cornerImage = await _loadLogoImage(hiLogoPath);
+    if (cornerImage == null) return;
+    try {
+      final double srcW = cornerImage.width.toDouble();
+      final double srcH = cornerImage.height.toDouble();
+      if (srcW <= 0 || srcH <= 0) return;
+
+      double drawH = storeHiCornerHeight * scale;
+      double drawW = srcW * (drawH / srcH);
+      final double maxW = storeHiCornerMaxWidth * scale;
+      if (drawW > maxW) {
+        drawW = maxW;
+        drawH = srcH * (drawW / srcW);
+      }
+
+      final double margin = storeHiCornerMargin * scale;
+      final double dstX = outW - margin - drawW;
+      canvas.drawImageRect(
+        cornerImage,
+        Rect.fromLTWH(0, 0, srcW, srcH),
+        Rect.fromLTWH(dstX, margin, drawW, drawH),
+        Paint()
+          ..filterQuality = ui.FilterQuality.high
+          ..colorFilter = const ColorFilter.matrix(storeHiCornerColorMatrix),
+      );
+    } finally {
+      cornerImage.dispose();
+    }
+  }
+
   /// Processes captured image file bytes and bakes the exact TimeMark layout into the final photo.
   /// Uses native Flutter ui.Canvas & TextPainter to guarantee 100% vector-precise match
   /// with the live camera screen preview layout.
@@ -29,6 +108,10 @@ class WatermarkService {
     bool saveToPublicGallery = true,
     List<double>? colorMatrix,
     int orientationDegrees = 0,
+    bool isFrontCamera = false,
+    bool drawWatermark = true,
+    bool? showStoreCornerHiLogo,
+    String? storeHiLogoPath,
   }) async {
     try {
       final Uint8List rawBytes = await imageFile.readAsBytes();
@@ -88,6 +171,13 @@ class WatermarkService {
 
       final bool photoIsPortrait = originalH >= originalW;
 
+      canvas.save();
+      if (isFrontCamera) {
+        // Mirror horizontally in output coordinate space to match the front camera live preview
+        canvas.translate(outW, 0);
+        canvas.scale(-1.0, 1.0);
+      }
+
       if (isLandscape && photoIsPortrait) {
         // Skia rotates the portrait photo 90° so it matches the landscape canvas orientation
         final double effAspect = originalH / originalW;
@@ -109,10 +199,14 @@ class WatermarkService {
 
         canvas.save();
         canvas.translate(outW / 2.0, outH / 2.0);
-        if (orientationDegrees == 270) {
-          canvas.rotate(-3.141592653589793 / 2.0); // -90° counter-clockwise (landscapeLeft)
+        // Front camera in landscape has inverted 90° rotation axis relative to back camera
+        final bool rotateCounterClockwise = isFrontCamera
+            ? (orientationDegrees == 90)
+            : (orientationDegrees == 270);
+        if (rotateCounterClockwise) {
+          canvas.rotate(-3.141592653589793 / 2.0);
         } else {
-          canvas.rotate(3.141592653589793 / 2.0); // +90° clockwise (landscapeRight)
+          canvas.rotate(3.141592653589793 / 2.0);
         }
         final Rect rotatedDst = Rect.fromCenter(
           center: Offset.zero,
@@ -151,7 +245,12 @@ class WatermarkService {
           canvas.drawImageRect(photoUiImage, Rect.fromLTWH(srcX, srcY, srcW, srcH), dstRect, photoPaint);
         }
       }
+      canvas.restore();
 
+      final DateTime now = DateTime.now();
+      ui.Image? logoUiImage;
+
+      if (drawWatermark) {
       // 4. Calculate scale factor relative to viewfinder screen width
       final double scale = (isLandscape ? outH : outW) / (viewfinderWidth > 0 ? viewfinderWidth : 390.0);
 
@@ -173,7 +272,6 @@ class WatermarkService {
                   : (120.0 * scale)));
       final double rightConstraintWidth = (viewfinderWidth - 16.0 - 74.0) * scale;
 
-      final DateTime now = DateTime.now();
       final String timeStr = DateFormat('HH:mm').format(now);
       final String dateStr = DateFormat('dd/MM/yyyy').format(now);
       final String dayStr = LocaleService.dayName(now);
@@ -261,24 +359,10 @@ class WatermarkService {
       final double timeDateTotalWidth = timePainter.width + (17.5 * scale) + dateColW;
 
       // Prepare Logo Image
-      ui.Image? logoUiImage;
       double logoW = logoTargetHeight * 1.5;
       if (hasLogo) {
-        try {
-          Uint8List? logoBytes = _logoBytesCache[logoAssetPath];
-          if (logoBytes == null) {
-            final file = File(logoAssetPath);
-            if (file.existsSync()) {
-              logoBytes = await file.readAsBytes();
-            } else {
-              final ByteData logoData = await rootBundle.load(logoAssetPath);
-              logoBytes = logoData.buffer.asUint8List();
-            }
-            _logoBytesCache[logoAssetPath] = logoBytes;
-          }
-          final ui.Codec logoCodec = await ui.instantiateImageCodec(logoBytes);
-          final ui.FrameInfo logoFrame = await logoCodec.getNextFrame();
-          logoUiImage = logoFrame.image;
+        logoUiImage = await _loadLogoImage(logoAssetPath);
+        if (logoUiImage != null) {
           if (isStandardLogo) {
             logoW = timeDateTotalWidth;
           } else {
@@ -289,8 +373,6 @@ class WatermarkService {
               logoW = rightConstraintWidth;
             }
           }
-        } catch (logoErr) {
-          debugPrint('Logo load error: $logoErr');
         }
       }
 
@@ -395,6 +477,11 @@ class WatermarkService {
       addressPainter.paint(canvas, Offset.zero);
       canvas.restore();
 
+      final bool drawCornerHi = showStoreCornerHiLogo ?? BrandAssetService.isActivated;
+      if (drawCornerHi) {
+        await _drawStoreCornerHiLogo(canvas, outW, scale, storeHiLogoPath ?? BrandAssetService.activeHiLogo);
+      }
+      }
 
       final ui.Picture picture = recorder.endRecording();
       final ui.Image finalUiImage = await picture.toImage(outW.toInt(), outH.toInt());
@@ -415,7 +502,11 @@ class WatermarkService {
       final File savedFile = File(targetPath);
       await savedFile.writeAsBytes(finalBytes);
 
-      debugPrint('Saved 100% screen-matched vector watermarked photo to: $targetPath');
+      debugPrint(
+        'Saved 100% screen-matched vector watermarked photo to: $targetPath '
+        '(raw=${originalW.toInt()}x${originalH.toInt()}, out=${outW.toInt()}x${outH.toInt()}, '
+        'deg=$orientationDegrees, front=$isFrontCamera, wm=$drawWatermark)',
+      );
 
       // 8. Save image to device public gallery asynchronously in background (fire-and-forget, non-blocking)
       if (saveToPublicGallery) {
@@ -441,6 +532,8 @@ class WatermarkService {
     String logoAssetPath = 'assets/images/default_logo.png',
     DateTime? customDateTime,
     int orientationDegrees = 0,
+    bool? showStoreCornerHiLogo,
+    String? storeHiLogoPath,
   }) async {
     try {
       final double outW = targetWidth;
@@ -564,18 +657,8 @@ class WatermarkService {
       ui.Image? logoUiImage;
       double logoW = logoTargetHeight * 1.5;
       if (hasLogo) {
-        try {
-          Uint8List logoBytes;
-          final file = File(logoAssetPath);
-          if (file.existsSync()) {
-            logoBytes = await file.readAsBytes();
-          } else {
-            final ByteData logoData = await rootBundle.load(logoAssetPath);
-            logoBytes = logoData.buffer.asUint8List();
-          }
-          final ui.Codec logoCodec = await ui.instantiateImageCodec(logoBytes);
-          final ui.FrameInfo logoFrame = await logoCodec.getNextFrame();
-          logoUiImage = logoFrame.image;
+        logoUiImage = await _loadLogoImage(logoAssetPath);
+        if (logoUiImage != null) {
           if (isStandardLogo) {
             logoW = timeDateTotalWidth;
           } else {
@@ -586,8 +669,6 @@ class WatermarkService {
               logoW = rightConstraintWidth;
             }
           }
-        } catch (logoErr) {
-          debugPrint('Logo load error: $logoErr');
         }
       }
 
@@ -692,6 +773,10 @@ class WatermarkService {
       addressPainter.paint(canvas, Offset.zero);
       canvas.restore();
 
+      final bool drawCornerHi = showStoreCornerHiLogo ?? BrandAssetService.isActivated;
+      if (drawCornerHi) {
+        await _drawStoreCornerHiLogo(canvas, outW, scale, storeHiLogoPath ?? BrandAssetService.activeHiLogo);
+      }
 
       final ui.Picture picture = recorder.endRecording();
       final ui.Image finalUiImage = await picture.toImage(outW.toInt(), outH.toInt());

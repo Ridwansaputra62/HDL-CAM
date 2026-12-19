@@ -403,8 +403,19 @@ class _VideoEditScreenState extends State<VideoEditScreen> {
                             fit: StackFit.expand,
                             alignment: Alignment.center,
                             children: [
-                              // The Video Player
-                              VideoPlayer(_controller),
+                              // The Video Player (fitted & micro-overscanned to eliminate sub-pixel edge lines)
+                              FittedBox(
+                                fit: BoxFit.cover,
+                                clipBehavior: Clip.hardEdge,
+                                child: SizedBox(
+                                  width: _controller.value.size.width > 0 ? _controller.value.size.width : 1080,
+                                  height: _controller.value.size.height > 0 ? _controller.value.size.height : 1920,
+                                  child: Transform.scale(
+                                    scale: 1.006,
+                                    child: VideoPlayer(_controller),
+                                  ),
+                                ),
+                              ),
 
                               // Play/Pause Center Overlay Button
                               GestureDetector(

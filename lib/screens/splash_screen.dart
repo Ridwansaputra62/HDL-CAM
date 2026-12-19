@@ -14,16 +14,14 @@ class _SplashScreenState extends State<SplashScreen> {
   void initState() {
     super.initState();
 
-    // Display official panda mascot splash screen
+    // Always enter CameraScreen directly in General mode on first launch
     Future.delayed(const Duration(milliseconds: 2000), () {
       if (!mounted) return;
-
-      const Widget destination = CameraScreen();
 
       Navigator.of(context).pushReplacement(
         PageRouteBuilder(
           transitionDuration: const Duration(milliseconds: 400),
-          pageBuilder: (_, __, ___) => destination,
+          pageBuilder: (_, __, ___) => const CameraScreen(),
           transitionsBuilder: (_, animation, __, child) {
             return FadeTransition(opacity: animation, child: child);
           },
@@ -48,9 +46,14 @@ class _SplashScreenState extends State<SplashScreen> {
     return Scaffold(
       backgroundColor: Colors.white,
       body: SizedBox.expand(
-        child: Image(
-          image: BrandAssetService.getSplashImageProvider(),
-          fit: BoxFit.cover,
+        child: ValueListenableBuilder<int>(
+          valueListenable: BrandAssetService.assetsVersionNotifier,
+          builder: (context, _, __) {
+            return Image(
+              image: BrandAssetService.getSplashImageProvider(),
+              fit: BoxFit.cover,
+            );
+          },
         ),
       ),
     );

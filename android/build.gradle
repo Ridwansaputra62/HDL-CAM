@@ -6,7 +6,6 @@ buildscript {
     }
 
     dependencies {
-        classpath 'com.android.tools:r8:8.2.42'
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
     }
 }
@@ -28,6 +27,24 @@ subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"
 }
 subprojects {
+    afterEvaluate { project ->
+        if (project.hasProperty("android")) {
+            project.android {
+                if (namespace == null) {
+                    def manifest = new File(project.projectDir, "src/main/AndroidManifest.xml")
+                    if (manifest.exists()) {
+                        def parsed = new XmlSlurper().parse(manifest)
+                        if (parsed.@package?.toString()) {
+                            namespace parsed.@package.toString()
+                        }
+                    }
+                    if (namespace == null) {
+                        namespace project.group.toString()
+                    }
+                }
+            }
+        }
+    }
     project.evaluationDependsOn(':app')
     project.configurations.all {
         resolutionStrategy.eachDependency { details ->

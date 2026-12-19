@@ -21,6 +21,7 @@ class PendingMediaItem {
   final bool isWatermarkVisible;
   final List<double>? colorMatrix;
   final int orientationDegrees;
+  final bool isFrontCamera;
   bool isProcessing;
   String? finalFilePath;
 
@@ -39,6 +40,7 @@ class PendingMediaItem {
     this.isWatermarkVisible = true,
     this.colorMatrix,
     this.orientationDegrees = 0,
+    this.isFrontCamera = false,
     this.isProcessing = true,
     this.finalFilePath,
   });
@@ -87,6 +89,7 @@ class WatermarkQueueService {
     bool isWatermarkVisible = true,
     List<double>? colorMatrix,
     int orientationDegrees = 0,
+    bool isFrontCamera = false,
   }) {
     final String id = 'pending_photo_${DateTime.now().millisecondsSinceEpoch}_${rawFile.path.hashCode}';
     final item = PendingMediaItem(
@@ -104,6 +107,7 @@ class WatermarkQueueService {
       isWatermarkVisible: isWatermarkVisible,
       colorMatrix: colorMatrix,
       orientationDegrees: orientationDegrees,
+      isFrontCamera: isFrontCamera,
     );
 
     _queue.add(item);
@@ -123,6 +127,7 @@ class WatermarkQueueService {
     required String logoAssetPath,
     bool isWatermarkVisible = true,
     int orientationDegrees = 0,
+    bool isFrontCamera = false,
   }) {
     final String id = 'pending_video_${DateTime.now().millisecondsSinceEpoch}_${rawVideoFile.path.hashCode}';
     final item = PendingMediaItem(
@@ -137,6 +142,7 @@ class WatermarkQueueService {
       logoAssetPath: logoAssetPath,
       isWatermarkVisible: isWatermarkVisible,
       orientationDegrees: orientationDegrees,
+      isFrontCamera: isFrontCamera,
     );
 
     _queue.add(item);
@@ -190,7 +196,7 @@ class WatermarkQueueService {
           final File rawFile = File(item.tempFilePath);
           if (rawFile.existsSync()) {
             File? savedPhoto;
-            if (item.isWatermarkVisible) {
+            if (item.isWatermarkVisible || item.isFrontCamera || item.colorMatrix != null || item.orientationDegrees != 0) {
               savedPhoto = await WatermarkService.applyWatermarkAndSave(
                 imageFile: rawFile,
                 locationText: item.locationText,
@@ -201,6 +207,8 @@ class WatermarkQueueService {
                 logoAssetPath: item.logoAssetPath,
                 colorMatrix: item.colorMatrix,
                 orientationDegrees: item.orientationDegrees,
+                isFrontCamera: item.isFrontCamera,
+                drawWatermark: item.isWatermarkVisible,
               );
             } else {
               // Save clean photo without watermark
@@ -241,6 +249,7 @@ class WatermarkQueueService {
               isWatermarkVisible: item.isWatermarkVisible,
               saveToPublicGallery: true,
               orientationDegrees: item.orientationDegrees,
+              isFrontCamera: item.isFrontCamera,
             );
 
             if (savedVideo != null) {

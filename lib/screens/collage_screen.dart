@@ -18,7 +18,6 @@ import 'package:hdl_cam/core/services/app_settings_service.dart';
 import 'package:hdl_cam/core/services/locale_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
-import 'package:hdl_cam/core/utils/share_origin.dart';
 import 'package:hdl_cam/core/widgets/custom_logo_dialog.dart';
 import 'package:hdl_cam/core/services/video_watermark_service.dart';
 import 'package:hdl_cam/screens/photo_view_screen.dart';
@@ -122,9 +121,16 @@ class _CollageScreenState extends State<CollageScreen> {
       orElse: () => NoteMode.perPhoto,
     );
     _showHeader = AppSettingsService.collageShowHeader;
+    _showFooter = AppSettingsService.collageShowFooter;
     _showTitle = AppSettingsService.collageShowTitle;
     _showSubtitle = AppSettingsService.collageShowSubtitle;
     _showDescription = AppSettingsService.collageShowDescription;
+    _titleController.text = AppSettingsService.collageTitleText;
+    _subtitleController.text = AppSettingsService.collageSubtitleText;
+    _descriptionController.text = AppSettingsService.collageDescriptionText;
+    _titleFontSize = AppSettingsService.collageTitleFontSize;
+    _subtitleFontSize = AppSettingsService.collageSubtitleFontSize;
+    _descriptionFontSize = AppSettingsService.collageDescriptionFontSize;
     _loadUiImages();
   }
 
@@ -199,9 +205,10 @@ class _CollageScreenState extends State<CollageScreen> {
 
         if (boundary != null && rootBox != null) {
           final Size rootSize = rootBox.size;
-          final double scale = 1080.0 / rootSize.width;
-          const int targetWidth = 1080;
-          final int targetHeight = ((rootSize.height * scale) / 2.0).round() * 2;
+          const int targetWidth = 1072;
+          final double scaleX = targetWidth / rootSize.width;
+          final int targetHeight = (((rootSize.height * scaleX) / 16.0).round() * 16).clamp(16, 4096);
+          final double scaleY = targetHeight / rootSize.height;
 
           final List<Map<String, dynamic>> videoSlots = [];
 
@@ -219,10 +226,10 @@ class _CollageScreenState extends State<CollageScreen> {
 
               videoSlots.add({
                 'videoPath': vp.path,
-                'slotX': slotOffset.dx * scale,
-                'slotY': slotOffset.dy * scale,
-                'slotWidth': slotSize.width * scale,
-                'slotHeight': slotSize.height * scale,
+                'slotX': slotOffset.dx * scaleX,
+                'slotY': slotOffset.dy * scaleY,
+                'slotWidth': slotSize.width * scaleX,
+                'slotHeight': slotSize.height * scaleY,
                 'cropScale': cropScale,
                 'cropOffsetX': cropOffsetX,
                 'cropOffsetY': cropOffsetY,
@@ -231,7 +238,7 @@ class _CollageScreenState extends State<CollageScreen> {
           }
 
           if (videoSlots.isNotEmpty) {
-            final ui.Image capturedImage = await boundary.toImage(pixelRatio: scale);
+            final ui.Image capturedImage = await boundary.toImage(pixelRatio: scaleX);
 
             // Punch transparent holes in captured image at every video slot
             final recorder = ui.PictureRecorder();
@@ -259,8 +266,8 @@ class _CollageScreenState extends State<CollageScreen> {
               final double sh = (slot['slotHeight'] as num).toDouble();
 
               final rrect = RRect.fromRectAndRadius(
-                Rect.fromLTWH(sx, sy, sw, sh),
-                Radius.circular(6.0 * scale),
+                Rect.fromLTWH(sx + 0.5, sy + 0.5, (sw - 1.0).clamp(4.0, targetWidth.toDouble()), (sh - 1.0).clamp(4.0, targetHeight.toDouble())),
+                Radius.circular(6.0 * scaleX),
               );
               canvas.drawRRect(rrect, clearPaint);
             }
@@ -510,13 +517,12 @@ class _CollageScreenState extends State<CollageScreen> {
       await Share.shareXFiles(
         [xFile],
         text: isVideo ? 'Video Kolase HDL-CAM 🎬' : 'Kolase Foto HDL-CAM 📸',
-        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (e) {
       debugPrint('Error with Share.shareXFiles: $e');
       try {
         final xFile = XFile(filePath);
-        await Share.shareXFiles([xFile], sharePositionOrigin: shareOriginOf(context));
+        await Share.shareXFiles([xFile]);
       } catch (err) {
         debugPrint('Fallback share failed: $err');
         if (mounted) {
@@ -663,15 +669,15 @@ class _CollageScreenState extends State<CollageScreen> {
                 const SizedBox(width: 12),
               ],
             ),
-            body: SingleChildScrollView(
-              physics: const BouncingScrollPhysics(),
-              padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
-              child: Center(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: InteractiveViewer(
-                    minScale: 0.5,
-                    maxScale: 4.0,
+            body: InteractiveViewer(
+              minScale: 1.0,
+              maxScale: 5.0,
+              child: SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
+                child: Center(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
                     child: Image.file(
                       File(filePath),
                       width: MediaQuery.of(ctx).size.width - 24,
@@ -828,6 +834,7 @@ class _CollageScreenState extends State<CollageScreen> {
     required double minFontSize,
     required double maxFontSize,
     bool isMultiline = false,
+    ValueChanged<String>? onTextChanged,
     required ValueChanged<double> onFontSizeChanged,
     bool? isVisible,
     ValueChanged<bool>? onVisibilityChanged,
@@ -891,6 +898,7 @@ class _CollageScreenState extends State<CollageScreen> {
                       ),
                       onChanged: (val) {
                         setState(() {});
+                        onTextChanged?.call(val);
                       },
                     ),
                     const SizedBox(height: 16),
@@ -1354,8 +1362,8 @@ Widget build(BuildContext context) {
                         ? isCustomLogo
                         : (!isCustomLogo && (
                             _selectedTemplateLogo == logo['path'] ||
-                            (logo['path'] == BrandAssetService.activeCollageLogo && (_selectedTemplateLogo == AppSettingsService.panda1Logo || _selectedTemplateLogo == 'assets/images/hdl_panda.png')) ||
-                            (logo['path'] == BrandAssetService.activeTemplateLogo && (_selectedTemplateLogo == AppSettingsService.panda2Logo || _selectedTemplateLogo == 'assets/images/hdl_panda2.png')) ||
+                            (logo['path'] == BrandAssetService.activeCollageLogo && (_selectedTemplateLogo == AppSettingsService.panda1Logo || _selectedTemplateLogo == 'assets/images/hdl_panda_1.png')) ||
+                            (logo['path'] == BrandAssetService.activeTemplateLogo && (_selectedTemplateLogo == AppSettingsService.panda2Logo || _selectedTemplateLogo == 'assets/images/hdl_panda_2.png')) ||
                             (logo['path'] == BrandAssetService.activeWatermarkLogo && (_selectedTemplateLogo == AppSettingsService.defaultWatermarkLogo || _selectedTemplateLogo == 'assets/images/hdl_logo_1.png')) ||
                             (logo['path'] == BrandAssetService.activeHiLogo && (_selectedTemplateLogo == 'assets/images/default_logo1.png' || _selectedTemplateLogo == 'assets/images/hdl_logo_2.png'))
                           )));
@@ -1845,14 +1853,14 @@ Widget build(BuildContext context) {
       width: containerW,
       decoration: BoxDecoration(
         color: (isOffscreenExport && _selectedPhotos.any((p) => p.isVideo)) ? Colors.transparent : canvasBg,
-        borderRadius: BorderRadius.circular(16),
-        border: (isOffscreenExport && _selectedPhotos.any((p) => p.isVideo))
+        borderRadius: isOffscreenExport ? BorderRadius.zero : BorderRadius.circular(16),
+        border: isOffscreenExport
             ? null
             : Border.all(
                 color: isDark ? Colors.white12 : Colors.black12,
                 width: 1,
               ),
-        boxShadow: (isOffscreenExport && _selectedPhotos.any((p) => p.isVideo))
+        boxShadow: isOffscreenExport
             ? []
             : [
                 BoxShadow(
@@ -1867,7 +1875,7 @@ Widget build(BuildContext context) {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // Header Preview Banner (Theme Adaptive)
-          if (_showHeader) _buildInteractiveHeaderBanner(isDark, previewWidth: containerW),
+          if (_showHeader) _buildInteractiveHeaderBanner(isDark, previewWidth: containerW, isPreviewOnly: isPreviewOnly, isOffscreenExport: isOffscreenExport),
 
           // Subheader row (Sebelum, Proses, Sesudah)
           
@@ -1884,7 +1892,7 @@ Widget build(BuildContext context) {
               padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
               decoration: BoxDecoration(
                 color: isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEF),
-                borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)),
+                borderRadius: isOffscreenExport ? BorderRadius.zero : const BorderRadius.vertical(bottom: Radius.circular(16)),
                 border: Border(
                   top: BorderSide(
                     color: isDark ? const Color(0xFFFFD700) : AppTheme.primaryRed,
@@ -1932,6 +1940,7 @@ Widget build(BuildContext context) {
                     onChanged: (val) {
                       setModalState(() => _showHeader = val);
                       setState(() => _showHeader = val);
+                      AppSettingsService.setCollageShowHeader(val);
                     },
                   ),
                   SwitchListTile(
@@ -1941,6 +1950,7 @@ Widget build(BuildContext context) {
                     onChanged: (val) {
                       setModalState(() => _showFooter = val);
                       setState(() => _showFooter = val);
+                      AppSettingsService.setCollageShowFooter(val);
                     },
                   ),
                   SwitchListTile(
@@ -1989,7 +1999,7 @@ Widget build(BuildContext context) {
   }
 
   /// Plain text clickable header banner
-  Widget _buildInteractiveHeaderBanner(bool isDark, {double previewWidth = 360.0, bool isPreviewOnly = false}) {
+  Widget _buildInteractiveHeaderBanner(bool isDark, {double previewWidth = 360.0, bool isPreviewOnly = false, bool isOffscreenExport = false}) {
     final List<Color> bgColors = isDark
         ? [const Color(0xFF7A141E), const Color(0xFF38070D)]
         : [const Color(0xFFFFFFFF), const Color(0xFFF8F8FA)];
@@ -2014,7 +2024,7 @@ Widget build(BuildContext context) {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+        borderRadius: isOffscreenExport ? BorderRadius.zero : const BorderRadius.vertical(top: Radius.circular(16)),
         border: Border(bottom: BorderSide(color: accentLineColor, width: 4.0 * scale)),
       ),
       child: GestureDetector(
@@ -2048,7 +2058,11 @@ Widget build(BuildContext context) {
                             fontSize: _titleFontSize,
                             minFontSize: 30.0,
                             maxFontSize: 140.0,
-                            onFontSizeChanged: (val) => setState(() => _titleFontSize = val),
+                            onTextChanged: AppSettingsService.setCollageTitleText,
+                            onFontSizeChanged: (val) {
+                              setState(() => _titleFontSize = val);
+                              AppSettingsService.setCollageTitleFontSize(val);
+                            },
                             isVisible: _showTitle,
                             onVisibilityChanged: (val) {
                               setState(() => _showTitle = val);
@@ -2075,7 +2089,11 @@ Widget build(BuildContext context) {
                             fontSize: _subtitleFontSize,
                             minFontSize: 20.0,
                             maxFontSize: 90.0,
-                            onFontSizeChanged: (val) => setState(() => _subtitleFontSize = val),
+                            onTextChanged: AppSettingsService.setCollageSubtitleText,
+                            onFontSizeChanged: (val) {
+                              setState(() => _subtitleFontSize = val);
+                              AppSettingsService.setCollageSubtitleFontSize(val);
+                            },
                             isVisible: _showSubtitle,
                             onVisibilityChanged: (val) {
                               setState(() => _showSubtitle = val);
@@ -2104,7 +2122,11 @@ Widget build(BuildContext context) {
                             minFontSize: 16.0,
                             maxFontSize: 60.0,
                             isMultiline: true,
-                            onFontSizeChanged: (val) => setState(() => _descriptionFontSize = val),
+                            onTextChanged: AppSettingsService.setCollageDescriptionText,
+                            onFontSizeChanged: (val) {
+                              setState(() => _descriptionFontSize = val);
+                              AppSettingsService.setCollageDescriptionFontSize(val);
+                            },
                             isVisible: _showDescription,
                             onVisibilityChanged: (val) {
                               setState(() => _showDescription = val);
@@ -3517,6 +3539,9 @@ Widget build(BuildContext context) {
             fit: StackFit.expand,
             children: [
               InteractiveViewer(
+                minScale: 1.0,
+                maxScale: 6.0,
+                clipBehavior: Clip.none,
                 child: Image.file(
                   File(photo.path),
                   fit: BoxFit.contain,
