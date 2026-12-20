@@ -70,7 +70,7 @@ SPEC CHECKSUMS:
   ffmpeg_kit_flutter_new: 8e5a0264340036d40065839eeba280efae216c47
   Flutter: cabc95a1d2626b1b06e7179b784ebcf0c0cde467
   gal: 44e5b10dbd347c8247a2851acee6c1fbe282c1d3
-  geocoding_ios: 86f1c479822f07a2f79f7094f2b753d1e9e20215
+  geocoding_ios: 33776c9ebb98d037b5e025bb0e7537f6dd19646e
   geolocator_apple: ab36aa0e8b7d7a2d7639b3b4e48308394e8cef5e
   image_picker_ios: e0ece4aa2a75771a7de3fa735d26d90817041326
   native_device_orientation: e3580675687d5034770da198f6839ebf2122ef94
