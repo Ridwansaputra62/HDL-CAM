@@ -18,7 +18,7 @@ import 'package:easy_localization/easy_localization.dart';
 import 'package:hdl_cam/core/services/app_settings_service.dart';
 import 'package:hdl_cam/core/services/locale_service.dart';
 import 'package:path/path.dart' as p;
-import 'package:share_plus/share_plus.dart';
+import 'package:hdl_cam/core/services/media_share_service.dart';
 import 'package:hdl_cam/core/widgets/custom_logo_dialog.dart';
 import 'package:hdl_cam/core/services/video_watermark_service.dart';
 import 'package:hdl_cam/screens/photo_view_screen.dart';
@@ -520,20 +520,21 @@ class _ComparisonTemplateScreenState extends State<ComparisonTemplateScreen> {
     final file = File(filePath);
     if (!file.existsSync()) return;
 
-    final bool isVideo = filePath.toLowerCase().endsWith('.mp4');
+    final bool isVideo = MediaShareService.isVideoPath(filePath);
 
     try {
-      final xFile = XFile(filePath, mimeType: isVideo ? 'video/mp4' : 'image/jpeg');
-      await Share.shareXFiles(
-        [xFile],
+      await MediaShareService.shareFiles(
+        [filePath],
         sharePositionOrigin: shareOriginOf(context),
         text: isVideo ? 'Video Kolase HDL-CAM 🎬' : 'Kolase Foto HDL-CAM 📸',
       );
     } catch (e) {
-      debugPrint('Error with Share.shareXFiles: $e');
+      debugPrint('Error sharing collage file: $e');
       try {
-        final xFile = XFile(filePath);
-        await Share.shareXFiles([xFile], sharePositionOrigin: shareOriginOf(context));
+        await MediaShareService.shareFiles(
+          [filePath],
+          sharePositionOrigin: shareOriginOf(context),
+        );
       } catch (err) {
         debugPrint('Fallback share failed: $err');
         if (mounted) {

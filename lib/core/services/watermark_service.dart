@@ -112,6 +112,7 @@ class WatermarkService {
     bool drawWatermark = true,
     bool? showStoreCornerHiLogo,
     String? storeHiLogoPath,
+    Uint8List? annotationOverlayBytes,
   }) async {
     try {
       final Uint8List rawBytes = await imageFile.readAsBytes();
@@ -481,6 +482,23 @@ class WatermarkService {
       if (drawCornerHi) {
         await _drawStoreCornerHiLogo(canvas, outW, scale, storeHiLogoPath ?? BrandAssetService.activeHiLogo);
       }
+      }
+
+      if (annotationOverlayBytes != null && annotationOverlayBytes.isNotEmpty) {
+        try {
+          final ui.Codec ovCodec = await ui.instantiateImageCodec(annotationOverlayBytes);
+          final ui.FrameInfo ovFrame = await ovCodec.getNextFrame();
+          final ui.Image ovImage = ovFrame.image;
+          canvas.drawImageRect(
+            ovImage,
+            Rect.fromLTWH(0, 0, ovImage.width.toDouble(), ovImage.height.toDouble()),
+            Rect.fromLTWH(0, 0, outW, outH),
+            Paint()..filterQuality = FilterQuality.high,
+          );
+          ovImage.dispose();
+        } catch (e) {
+          debugPrint('Error compositing live annotation overlay: $e');
+        }
       }
 
       final ui.Picture picture = recorder.endRecording();

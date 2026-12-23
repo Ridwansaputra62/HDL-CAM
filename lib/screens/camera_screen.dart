@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:google_fonts/google_fonts.dart';
 
@@ -23,6 +24,8 @@ import 'package:hdl_cam/core/services/brand_asset_service.dart';
 import 'package:hdl_cam/core/services/watermark_queue_service.dart';
 import 'package:hdl_cam/screens/store_activation_screen.dart';
 import 'package:hdl_cam/core/services/app_route_observer.dart';
+import 'package:hdl_cam/core/services/screen_awake_service.dart';
+import 'package:hdl_cam/core/widgets/camera_annotation_overlay.dart';
 
 class CameraScreen extends StatefulWidget {
   final bool isPickerMode;
@@ -40,7 +43,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   CameraDescription? _primaryBackCamera;
   CameraDescription? _ultraWideBackCamera;
   CameraDescription? _frontCamera;
+  static const MethodChannel _deviceChannel = MethodChannel('com.hdl.hdl_cam/device');
   bool _hasSeparateUltraWideLens = false;
+  bool _hasLogicalZoomOut = false;
+  bool _ultraWideInfoProbed = false;
+  double _ultraWideZoomFactor = 0.6;
+  double _backMinZoom = 1.0;
+  double _backMaxZoom = 4.0;
   bool _isSwitchingLens = false;
   bool _isSwitchCoolingDown = false;
   bool _isCameraInitialized = false;
@@ -150,7 +159,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   bool _showFocusCircle = false;
   Timer? _focusTimer;
   double _currentZoom = 1.0;
-  double _minZoom = 0.6;
+  double _minZoom = 1.0;
   double _maxZoom = 4.0;
   double _baseZoom = 1.0;
   bool _showPinchZoomBadge = false;
@@ -172,6 +181,24 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   // Auto-hide timer for brightness & filter popup (5 seconds)
   Timer? _popupAutoCloseTimer;
+
+  // Live pre-capture annotation editor state
+  final GlobalKey<CameraAnnotationOverlayState> _annotationKey = GlobalKey<CameraAnnotationOverlayState>();
+  bool _isAnnotationEditMode = false;
+  CameraAnnotationTool _annotationTool = CameraAnnotationTool.symbol;
+  Color _annotationColor = const Color(0xFFC8102E);
+  Color? _annotationBgColor; // null = transparent background by default
+  double _annotationStrokeWidth = 6.0;
+  bool _annotationIsEraser = false;
+  static const List<Color> _annotationPalette = [
+    Color(0xFFC8102E),
+    Color(0xFFE2C474),
+    Color(0xFFFFD700),
+    Color(0xFF4CAF50),
+    Color(0xFF2196F3),
+    Colors.white,
+    Color(0xFF1E2022),
+  ];
 
   void _startPopupAutoCloseTimer() {
     _popupAutoCloseTimer?.cancel();
@@ -282,20 +309,23 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   Future<void> _setZoom(double zoom) async {
     if (_controller == null || !_controller!.value.isInitialized) return;
-    final double targetZoom = zoom.clamp(_minZoom, _maxZoom);
+    final bool isBackLens = _controller!.description.lensDirection == CameraLensDirection.back;
+    final double effectiveMin = isBackLens ? _minZoom : 1.0;
+    final double targetZoom = zoom.clamp(effectiveMin, _maxZoom);
 
     setState(() {
       _currentZoom = targetZoom;
     });
 
-    // Handle physical ultra-wide camera switching if the hardware doesn't combine them into a single logical camera
-    if (_hasSeparateUltraWideLens && _ultraWideBackCamera != null && _primaryBackCamera != null && !_isRecordingVideo) {
-      if (targetZoom <= 0.65 && _controller!.description != _ultraWideBackCamera) {
+    // Handle physical ultra-wide camera switching when hardware exposes it as a separate camera ID
+    if (isBackLens && _hasSeparateUltraWideLens && _ultraWideBackCamera != null && _primaryBackCamera != null && !_isRecordingVideo) {
+      final double switchToUltraThreshold = (_ultraWideZoomFactor + 0.15).clamp(0.55, 0.85);
+      if (targetZoom <= switchToUltraThreshold && _controller!.description != _ultraWideBackCamera) {
         if (!_isSwitchingLens) {
           _isSwitchingLens = true;
           try {
-            await _onNewCameraSelected(_ultraWideBackCamera!, initialZoom: targetZoom);
-            AppSettingsService.setCameraZoom(targetZoom);
+            await _onNewCameraSelected(_ultraWideBackCamera!, initialZoom: _ultraWideZoomFactor);
+            AppSettingsService.setCameraZoom(_ultraWideZoomFactor);
           } finally {
             _isSwitchingLens = false;
           }
@@ -322,7 +352,14 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
     _isSettingZoom = true;
     try {
-      await _controller!.setZoomLevel(targetZoom);
+      final bool onUltraWide = isBackLens &&
+          _hasSeparateUltraWideLens &&
+          _ultraWideBackCamera != null &&
+          _controller!.description == _ultraWideBackCamera;
+      final double hardwareZoom = onUltraWide
+          ? (targetZoom / _ultraWideZoomFactor).clamp(1.0, 2.0)
+          : targetZoom;
+      await _controller!.setZoomLevel(hardwareZoom);
       AppSettingsService.setCameraZoom(targetZoom);
       if (mounted) {
         setState(() {
@@ -331,24 +368,21 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       }
     } catch (e) {
       debugPrint('Error setting zoom: $e');
-      if (targetZoom < 1.0) {
-        if (mounted) {
-          setState(() {
-            _minZoom = 1.0;
-            _currentZoom = 1.0;
-          });
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'camera.zoom_limit_notice'.trSafe(),
-                style: GoogleFonts.outfit(fontSize: 12, color: Colors.white),
-              ),
-              backgroundColor: Colors.black87,
-              behavior: SnackBarBehavior.floating,
-              duration: const Duration(seconds: 3),
+      if (targetZoom < 1.0 && mounted && !_hasSeparateUltraWideLens && !_hasLogicalZoomOut) {
+        setState(() {
+          _currentZoom = 1.0;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'camera.zoom_limit_notice'.trSafe(),
+              style: GoogleFonts.outfit(fontSize: 12, color: Colors.white),
             ),
-          );
-        }
+            backgroundColor: Colors.black87,
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(seconds: 3),
+          ),
+        );
       }
     } finally {
       _isSettingZoom = false;
@@ -530,6 +564,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       _aspectRatioValue = 3 / 4;
     }
     WidgetsBinding.instance.addObserver(this);
+    ScreenAwakeService.setKeepAwake(true);
 
     // Ensure appropriate logo is applied based on active mode
     if (BrandAssetService.isActivated) {
@@ -650,6 +685,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     BrandAssetService.assetsVersionNotifier.removeListener(_onBrandAssetsUpdated);
     appRouteObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
+    ScreenAwakeService.setKeepAwake(false);
 
     _backgroundCameraDisposeTimer?.cancel();
     _autoRecoveryTimer?.cancel();
@@ -677,12 +713,14 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     super.didPushNext();
     _autoRecoveryTimer?.cancel();
     _isCoveredByRoute = true;
+    ScreenAwakeService.setKeepAwake(false);
     _stopCameraForNavigation();
   }
 
   @override
   void didPopNext() {
     super.didPopNext();
+    ScreenAwakeService.setKeepAwake(true);
     _resumeCameraAfterNavigation();
   }
 
@@ -819,6 +857,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (state == AppLifecycleState.paused) {
       _autoRecoveryTimer?.cancel();
       _backgroundCameraDisposeTimer?.cancel();
+      ScreenAwakeService.setKeepAwake(false);
       _pauseOrientationSensor();
       if (_isRecordingVideo) {
         _toggleVideoRecording();
@@ -841,6 +880,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       }
       _resumeOrientationSensor();
       if (!_isCoveredByRoute) {
+        ScreenAwakeService.setKeepAwake(true);
         _handleAppResumed();
       }
     }
@@ -940,8 +980,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         final frontCameras = _cameras.where((c) => c.lensDirection == CameraLensDirection.front).toList();
 
         _primaryBackCamera = backCameras.isNotEmpty ? backCameras[0] : null;
-        _ultraWideBackCamera = backCameras.length > 1 ? backCameras[1] : null;
+        _ultraWideBackCamera = null;
         _frontCamera = frontCameras.isNotEmpty ? frontCameras[0] : null;
+
+        if (!_ultraWideInfoProbed && backCameras.isNotEmpty) {
+          await _detectUltraWideLens(backCameras);
+        }
 
         final bool preferFront = AppSettingsService.cameraLensIsFront;
         final CameraDescription preferredCamera = preferFront
@@ -972,6 +1016,61 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       } else if (mounted && !_isCoveredByRoute && !_isCameraInitialized && !_isRecovering) {
         _scheduleAutoRecovery();
       }
+    }
+  }
+
+  Future<void> _detectUltraWideLens(List<CameraDescription> backCameras) async {
+    _ultraWideInfoProbed = true;
+    try {
+      final info = await _deviceChannel.invokeMapMethod<String, dynamic>('getUltraWideInfo');
+      if (info == null) return;
+
+      final bool hasLogical = info['hasLogicalZoomOut'] == true;
+      final double minRatio = (info['minZoomRatio'] as num?)?.toDouble() ?? 1.0;
+      final String primaryId = (info['primaryCameraId'] as String?) ?? '';
+      final String ultraWideId = (info['ultraWideCameraId'] as String?) ?? '';
+      final double factor = (info['ultraWideZoomFactor'] as num?)?.toDouble() ?? 1.0;
+
+      if (primaryId.isNotEmpty) {
+        final primaryMatch = backCameras.where((c) => c.name == primaryId);
+        if (primaryMatch.isNotEmpty) {
+          _primaryBackCamera = primaryMatch.first;
+        }
+      }
+
+      CameraDescription? matchedUltra;
+      if (ultraWideId.isNotEmpty) {
+        final ultraMatch = backCameras.where((c) => c.name == ultraWideId);
+        if (ultraMatch.isNotEmpty && ultraMatch.first != _primaryBackCamera) {
+          matchedUltra = ultraMatch.first;
+        }
+      }
+
+      if (hasLogical && minRatio < 0.95) {
+        _hasLogicalZoomOut = true;
+        _hasSeparateUltraWideLens = false;
+        _ultraWideBackCamera = null;
+        _ultraWideZoomFactor = double.parse(minRatio.clamp(0.5, 0.7).toStringAsFixed(1));
+        _backMinZoom = _ultraWideZoomFactor;
+      } else if (matchedUltra != null) {
+        _hasLogicalZoomOut = false;
+        _hasSeparateUltraWideLens = true;
+        _ultraWideBackCamera = matchedUltra;
+        _ultraWideZoomFactor = double.parse(factor.clamp(0.5, 0.7).toStringAsFixed(1));
+        _backMinZoom = _ultraWideZoomFactor;
+      } else {
+        _hasLogicalZoomOut = false;
+        _hasSeparateUltraWideLens = false;
+        _ultraWideBackCamera = null;
+        _backMinZoom = 1.0;
+      }
+      debugPrint(
+        'UltraWide probe: logical=$_hasLogicalZoomOut separate=$_hasSeparateUltraWideLens factor=$_ultraWideZoomFactor backMin=$_backMinZoom ultraId=$ultraWideId',
+      );
+    } on MissingPluginException {
+      // Non-mobile platform — ignore.
+    } catch (e) {
+      debugPrint('Error probing ultra-wide lens: $e');
     }
   }
 
@@ -1121,46 +1220,55 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
           maxZ = await cameraController.getMaxZoomLevel();
         } catch (_) {}
 
-        if (!_zoomProbed) {
-          if (isBackLens) {
+        if (isBackLens) {
+          if (!_zoomProbed) {
             if (minZ < 0.95) {
-              minZ = double.parse(minZ.toStringAsFixed(1));
+              minZ = double.parse(minZ.clamp(0.5, 0.9).toStringAsFixed(1));
+              _hasLogicalZoomOut = true;
+              _ultraWideZoomFactor = minZ <= 0.55 ? 0.5 : minZ;
+              _backMinZoom = _ultraWideZoomFactor;
+            } else if (_hasLogicalZoomOut && _ultraWideZoomFactor < 0.95) {
+              try {
+                await cameraController.setZoomLevel(_ultraWideZoomFactor);
+                await cameraController.setZoomLevel(1.0);
+                _backMinZoom = _ultraWideZoomFactor;
+              } catch (_) {
+                _hasLogicalZoomOut = false;
+                _backMinZoom = _hasSeparateUltraWideLens ? _ultraWideZoomFactor : 1.0;
+              }
+            } else if (_hasSeparateUltraWideLens && _ultraWideBackCamera != null) {
+              _backMinZoom = _ultraWideZoomFactor;
             } else {
-              for (final candidate in [0.5, 0.6, 0.7, 0.8]) {
+              for (final candidate in [0.5, 0.6, 0.7]) {
                 try {
                   await cameraController.setZoomLevel(candidate);
-                  minZ = candidate;
                   await cameraController.setZoomLevel(1.0);
+                  _hasLogicalZoomOut = true;
+                  _ultraWideZoomFactor = candidate;
+                  _backMinZoom = candidate;
                   break;
                 } catch (_) {}
               }
             }
-          } else {
-            minZ = 1.0;
+
+            _backMaxZoom = maxZ > 10.0 ? 10.0 : (maxZ < 1.0 ? 4.0 : maxZ);
+            _zoomProbed = true;
           }
 
-          if (isBackLens && _ultraWideBackCamera != null && minZ >= 0.95) {
-            _hasSeparateUltraWideLens = true;
-            _minZoom = 0.6;
-          } else if (minZ <= 0.65) {
-            _hasSeparateUltraWideLens = false;
-            _minZoom = minZ;
-          } else {
-            _hasSeparateUltraWideLens = false;
-            _minZoom = 1.0;
-          }
-
-          _maxZoom = maxZ > 10.0 ? 10.0 : maxZ;
-          _zoomProbed = true;
+          _minZoom = _backMinZoom;
+          _maxZoom = _backMaxZoom;
+        } else {
+          _minZoom = 1.0;
+          _maxZoom = maxZ > 10.0 ? 10.0 : (maxZ < 1.0 ? 4.0 : maxZ);
         }
 
         final bool isUltraWideLens = isBackLens && _ultraWideBackCamera != null && cameraDescription == _ultraWideBackCamera;
         if (!isBackLens) {
           _currentZoom = 1.0;
+        } else if (isUltraWideLens) {
+          _currentZoom = _ultraWideZoomFactor;
         } else if (initialZoom != null) {
           _currentZoom = initialZoom.clamp(_minZoom, _maxZoom);
-        } else if (isUltraWideLens) {
-          _currentZoom = 0.6;
         } else if (_currentZoom < _minZoom || _currentZoom > _maxZoom) {
           _currentZoom = 1.0.clamp(_minZoom, _maxZoom);
         }
@@ -1168,7 +1276,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         _updateWheelZooms();
 
         try {
-          if (!isUltraWideLens) {
+          if (isUltraWideLens) {
+            await cameraController.setZoomLevel(1.0);
+          } else {
             await cameraController.setZoomLevel(_currentZoom);
           }
         } catch (_) {}
@@ -2713,6 +2823,9 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
 
     final File rawFile = File(rawPhoto.path);
+    final Uint8List? annotationOverlayBytes = (_annotationKey.currentState?.hasAnnotations == true)
+        ? await _annotationKey.currentState!.captureOverlayPng()
+        : null;
 
     // Instantly release shutter button state & trigger fly animation into gallery icon
     if (mounted) {
@@ -2725,7 +2838,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
     if (widget.isPickerMode) {
       File? savedPhoto;
-      if (applyWm || isFrontCamera || filterMatrix != null || _deviceDegrees != 0) {
+      if (applyWm || isFrontCamera || filterMatrix != null || _deviceDegrees != 0 || annotationOverlayBytes != null) {
         savedPhoto = await WatermarkService.applyWatermarkAndSave(
           imageFile: rawFile,
           locationText: locInfo.address.isNotEmpty ? locInfo.address : 'HDL-CAM',
@@ -2738,6 +2851,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
           orientationDegrees: _deviceDegrees,
           isFrontCamera: isFrontCamera,
           drawWatermark: applyWm,
+          annotationOverlayBytes: annotationOverlayBytes,
         );
       } else {
         final Directory dir = await WatermarkService.getHdlCameraDirectory();
@@ -2772,6 +2886,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         colorMatrix: filterMatrix,
         orientationDegrees: _deviceDegrees,
         isFrontCamera: isFrontCamera,
+        annotationOverlayBytes: annotationOverlayBytes,
       );
     }
   }
@@ -3744,6 +3859,70 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                               ),
                             ),
 
+                          // Live Pre-Capture Annotation Overlay (always visible when annotations exist, interactive in edit mode)
+                          Positioned.fill(
+                            child: CameraAnnotationOverlay(
+                              key: _annotationKey,
+                              isEditMode: _isAnnotationEditMode,
+                              currentTool: _annotationTool,
+                              selectedColor: _annotationColor,
+                              selectedBackgroundColor: _annotationBgColor,
+                              strokeWidth: _annotationStrokeWidth,
+                              isEraser: _annotationIsEraser,
+                              onChanged: () {
+                                if (mounted) setState(() {});
+                              },
+                            ),
+                          ),
+
+                          // Live Draw / Annotation Mode Indicator Badge
+                          if (_isAnnotationEditMode)
+                            Positioned(
+                              top: 10,
+                              left: 0,
+                              right: 0,
+                              child: IgnorePointer(
+                                child: Center(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black.withOpacity(0.65),
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(
+                                        color: AppTheme.primaryRed.withOpacity(0.9),
+                                        width: 1.2,
+                                      ),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black.withOpacity(0.3),
+                                          blurRadius: 6,
+                                        ),
+                                      ],
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(
+                                          Icons.draw_rounded,
+                                          color: AppTheme.primaryRed,
+                                          size: 14,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          'edit.live_mode_badge'.trSafe(),
+                                          style: GoogleFonts.outfit(
+                                            color: Colors.white,
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+
                           // 11. Dynamic Rotational Location Controls (GPS Button)
                           Builder(
                             builder: (context) {
@@ -3785,37 +3964,94 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                                 top: locTop,
                                 right: locRight,
                                 bottom: locBottom,
-                                child: AnimatedRotation(
-                                  turns: locTurns,
-                                  duration: const Duration(milliseconds: 300),
-                                  curve: Curves.easeOutCubic,
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: () => _fetchLocation(silent: false),
-                                    child: Container(
-                                      width: 44,
-                                      height: 44,
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withOpacity(0.55),
-                                        shape: BoxShape.circle,
-                                        border: Border.all(
-                                          color: const Color(0xFFE0E0E0).withOpacity(0.6),
-                                          width: 1.5,
-                                        ),
-                                        boxShadow: [
-                                          BoxShadow(
-                                            color: Colors.black.withOpacity(0.3),
-                                            blurRadius: 8,
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    // Live Draw / Edit Button directly above Location (GPS) icon
+                                    if (!_isAnnotationEditMode) ...[
+                                      AnimatedRotation(
+                                        turns: locTurns,
+                                        duration: const Duration(milliseconds: 300),
+                                        curve: Curves.easeOutCubic,
+                                        child: GestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          onTap: () {
+                                            setState(() {
+                                              _annotationTool = CameraAnnotationTool.pen;
+                                              _annotationIsEraser = false;
+                                              _isAnnotationEditMode = true;
+                                              _showFilterSelector = false;
+                                              _showBrightnessSlider = false;
+                                              _popupAutoCloseTimer?.cancel();
+                                            });
+                                          },
+                                          child: Container(
+                                            width: 44,
+                                            height: 44,
+                                            decoration: BoxDecoration(
+                                              color: (_annotationKey.currentState?.hasAnnotations == true)
+                                                  ? AppTheme.primaryRed.withOpacity(0.85)
+                                                  : Colors.black.withOpacity(0.55),
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                color: (_annotationKey.currentState?.hasAnnotations == true)
+                                                    ? Colors.white.withOpacity(0.85)
+                                                    : const Color(0xFFE0E0E0).withOpacity(0.6),
+                                                width: 1.5,
+                                              ),
+                                              boxShadow: [
+                                                BoxShadow(
+                                                  color: Colors.black.withOpacity(0.3),
+                                                  blurRadius: 8,
+                                                ),
+                                              ],
+                                            ),
+                                            child: Icon(
+                                              Icons.draw_rounded,
+                                              color: (_annotationKey.currentState?.hasAnnotations == true)
+                                                  ? Colors.white
+                                                  : const Color(0xFFE0E0E0),
+                                              size: 22,
+                                            ),
                                           ),
-                                        ],
+                                        ),
                                       ),
-                                      child: const Icon(
-                                        Icons.my_location_rounded,
-                                        color: Color(0xFFE0E0E0),
-                                        size: 22,
+                                      const SizedBox(height: 10),
+                                    ],
+                                    // Location (GPS) Button
+                                    AnimatedRotation(
+                                      turns: locTurns,
+                                      duration: const Duration(milliseconds: 300),
+                                      curve: Curves.easeOutCubic,
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap: () => _fetchLocation(silent: false),
+                                        child: Container(
+                                          width: 44,
+                                          height: 44,
+                                          decoration: BoxDecoration(
+                                            color: Colors.black.withOpacity(0.55),
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: const Color(0xFFE0E0E0).withOpacity(0.6),
+                                              width: 1.5,
+                                            ),
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: Colors.black.withOpacity(0.3),
+                                                blurRadius: 8,
+                                              ),
+                                            ],
+                                          ),
+                                          child: const Icon(
+                                            Icons.my_location_rounded,
+                                            color: Color(0xFFE0E0E0),
+                                            size: 22,
+                                          ),
+                                        ),
                                       ),
                                     ),
-                                  ),
+                                  ],
                                 ),
                               );
                             },
@@ -3831,9 +4067,16 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               width: double.infinity,
               color: emptySpaceColor,
               padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.max,
-                children: [
+              child: _isAnnotationEditMode
+                  ? Center(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: _buildLiveAnnotationToolbar(),
+                      ),
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.max,
+                      children: [
                   const Spacer(),
 
                   // Compact Horizontal Zoom Control
@@ -4180,123 +4423,464 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
+  Future<void> _showLiveTextNoteDialog() async {
+    final controller = TextEditingController();
+    final String? text = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E24),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text(
+          'edit.text_dialog_title'.trSafe(),
+          style: GoogleFonts.outfit(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+        ),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: InputDecoration(
+            hintText: 'edit.text_dialog_hint'.trSafe(),
+            hintStyle: const TextStyle(color: Colors.white38),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: Colors.white24),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: AppTheme.primaryRed, width: 1.5),
+            ),
+          ),
+          onSubmitted: (val) => Navigator.pop(ctx, val),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('edit.cancel'.trSafe(), style: const TextStyle(color: Colors.white60)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryRed,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: Text('edit.add_btn'.trSafe(), style: const TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (text != null && text.trim().isNotEmpty) {
+      _annotationKey.currentState?.addTextNote(text);
+    }
+  }
+
+  Widget _buildLiveAnnotationToolbar() {
+    final state = _annotationKey.currentState;
+    final bool canUndo = state?.canUndo ?? false;
+    final bool canRedo = state?.canRedo ?? false;
+
+    Widget buildSymbolBtn(CameraSymbolType type, IconData icon) {
+      return InkWell(
+        onTap: () => state?.addSymbol(type),
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: Colors.white.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Icon(icon, color: Colors.white, size: 18),
+        ),
+      );
+    }
+
+    Widget buildToolTab(CameraAnnotationTool tool, IconData icon, String label, VoidCallback? onExtraTap) {
+      final bool selected = _annotationTool == tool;
+      return InkWell(
+        onTap: () {
+          setState(() {
+            _annotationTool = tool;
+            _annotationIsEraser = false;
+          });
+          onExtraTap?.call();
+        },
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          decoration: BoxDecoration(
+            color: selected ? AppTheme.primaryRed.withOpacity(0.24) : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            border: selected ? Border.all(color: AppTheme.primaryRed, width: 1) : null,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: selected ? AppTheme.primaryRed : Colors.white70, size: 15),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: GoogleFonts.outfit(
+                  color: selected ? AppTheme.primaryRed : Colors.white70,
+                  fontSize: 11,
+                  fontWeight: selected ? FontWeight.bold : FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xDD141418),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white.withOpacity(0.14)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Row 1 (Top): Tool tabs + Undo/Redo/Clear + Simpan/Selesai
+          Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      buildToolTab(CameraAnnotationTool.symbol, Icons.category_rounded, 'edit.tool_symbol'.trSafe(), null),
+                      buildToolTab(CameraAnnotationTool.textNote, Icons.text_fields_rounded, 'edit.tool_text'.trSafe(), _showLiveTextNoteDialog),
+                      buildToolTab(CameraAnnotationTool.stepNumber, Icons.format_list_numbered_rounded, 'edit.tool_number'.trSafe(), () => state?.addStepNumber()),
+                      buildToolTab(CameraAnnotationTool.pen, Icons.draw_rounded, 'edit.tool_draw'.trSafe(), null),
+                    ],
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: Icon(Icons.undo_rounded, color: canUndo ? Colors.white : Colors.white24, size: 18),
+                onPressed: canUndo ? () => state?.undo() : null,
+                padding: const EdgeInsets.all(4),
+                constraints: const BoxConstraints(),
+                tooltip: 'edit.undo'.trSafe(),
+              ),
+              IconButton(
+                icon: Icon(Icons.redo_rounded, color: canRedo ? Colors.white : Colors.white24, size: 18),
+                onPressed: canRedo ? () => state?.redo() : null,
+                padding: const EdgeInsets.all(4),
+                constraints: const BoxConstraints(),
+                tooltip: 'edit.redo'.trSafe(),
+              ),
+              IconButton(
+                icon: const Icon(Icons.delete_outline_rounded, color: Colors.white70, size: 18),
+                onPressed: (state?.hasAnnotations ?? false) ? () => state?.clearAll() : null,
+                padding: const EdgeInsets.all(4),
+                constraints: const BoxConstraints(),
+                tooltip: 'edit.clear_all'.trSafe(),
+              ),
+              const SizedBox(width: 4),
+              InkWell(
+                onTap: () {
+                  state?.clearSelection();
+                  setState(() => _isAnnotationEditMode = false);
+                },
+                borderRadius: BorderRadius.circular(10),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primaryRed,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    'edit.save'.trSafe(),
+                    style: GoogleFonts.outfit(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          // Row 2 (Middle): Active tool sub-options
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                if (_annotationTool == CameraAnnotationTool.symbol) ...[
+                  buildSymbolBtn(CameraSymbolType.arrow, Icons.arrow_forward_rounded),
+                  const SizedBox(width: 6),
+                  buildSymbolBtn(CameraSymbolType.circleRing, Icons.circle_outlined),
+                  const SizedBox(width: 6),
+                  buildSymbolBtn(CameraSymbolType.rectangleBox, Icons.crop_square_rounded),
+                  const SizedBox(width: 6),
+                  buildSymbolBtn(CameraSymbolType.checkmark, Icons.check_circle_rounded),
+                  const SizedBox(width: 6),
+                  buildSymbolBtn(CameraSymbolType.cross, Icons.cancel_rounded),
+                ] else if (_annotationTool == CameraAnnotationTool.pen) ...[
+                  InkWell(
+                    onTap: () => setState(() => _annotationIsEraser = !_annotationIsEraser),
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: _annotationIsEraser ? AppTheme.primaryRed : Colors.white12,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Icon(Icons.cleaning_services_rounded, color: Colors.white, size: 16),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  for (final w in [3.0, 6.0, 10.0])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: InkWell(
+                        onTap: () => setState(() {
+                          _annotationIsEraser = false;
+                          _annotationStrokeWidth = w;
+                        }),
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: !_annotationIsEraser && _annotationStrokeWidth == w
+                                ? AppTheme.primaryRed.withOpacity(0.28)
+                                : Colors.white10,
+                            border: !_annotationIsEraser && _annotationStrokeWidth == w
+                                ? Border.all(color: AppTheme.primaryRed)
+                                : null,
+                          ),
+                          child: Center(
+                            child: Container(
+                              width: w + 2,
+                              height: w + 2,
+                              decoration: BoxDecoration(color: _annotationColor, shape: BoxShape.circle),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ] else if (_annotationTool == CameraAnnotationTool.textNote) ...[
+                  ElevatedButton.icon(
+                    onPressed: _showLiveTextNoteDialog,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.primaryRed,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: const Size(0, 28),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                    icon: const Icon(Icons.text_fields_rounded, size: 14),
+                    label: Text('edit.add_text_btn'.trSafe(), style: GoogleFonts.outfit(fontSize: 11, fontWeight: FontWeight.bold)),
+                  ),
+                ] else if (_annotationTool == CameraAnnotationTool.stepNumber) ...[
+                  ElevatedButton.icon(
+                    onPressed: () => state?.addStepNumber(),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.primaryRed,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: const Size(0, 28),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                    icon: const Icon(Icons.looks_one_rounded, size: 14),
+                    label: Text('edit.add_number_btn'.trSafe(), style: GoogleFonts.outfit(fontSize: 11, fontWeight: FontWeight.bold)),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+          // Row 3 (Bottom): Foreground color selector
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                Text(
+                  'edit.color'.trSafe(),
+                  style: GoogleFonts.outfit(
+                    color: Colors.white60,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                for (final c in _annotationPalette)
+                  GestureDetector(
+                    onTap: () {
+                      setState(() {
+                        _annotationColor = c;
+                        _annotationIsEraser = false;
+                      });
+                      state?.applyColorToSelected(c);
+                    },
+                    child: Container(
+                      width: 22,
+                      height: 22,
+                      margin: const EdgeInsets.symmetric(horizontal: 3),
+                      decoration: BoxDecoration(
+                        color: c,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: _annotationColor == c ? AppTheme.primaryRed : Colors.white54,
+                          width: _annotationColor == c ? 2.2 : 1,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          // Row 4 (Bottom): Background color selector (Default: Transparent)
+          if (_annotationTool != CameraAnnotationTool.pen)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    Text(
+                      'edit.bg_color'.trSafe(),
+                      style: GoogleFonts.outfit(
+                        color: Colors.white60,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    GestureDetector(
+                      onTap: () {
+                        setState(() => _annotationBgColor = null);
+                        state?.applyBackgroundColorToSelected(null);
+                      },
+                      child: Container(
+                        width: 22,
+                        height: 22,
+                        margin: const EdgeInsets.symmetric(horizontal: 3),
+                        decoration: BoxDecoration(
+                          color: Colors.transparent,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: _annotationBgColor == null ? AppTheme.primaryRed : Colors.white54,
+                            width: _annotationBgColor == null ? 2.2 : 1,
+                          ),
+                        ),
+                        child: const Icon(Icons.block_rounded, color: Colors.white70, size: 13),
+                      ),
+                    ),
+                    for (final c in _annotationPalette)
+                      GestureDetector(
+                        onTap: () {
+                          setState(() => _annotationBgColor = c);
+                          state?.applyBackgroundColorToSelected(c);
+                        },
+                        child: Container(
+                          width: 20,
+                          height: 20,
+                          margin: const EdgeInsets.symmetric(horizontal: 3),
+                          decoration: BoxDecoration(
+                            color: c,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: _annotationBgColor == c ? AppTheme.primaryRed : Colors.white54,
+                              width: _annotationBgColor == c ? 2.2 : 1,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCompactHorizontalZoomControl() {
     final bool isDark = ThemeService.isDarkMode;
     const Color activeColor = AppTheme.primaryRed;
     final Color inactiveColor = isDark ? Colors.white : const Color(0xFF333333);
+    final bool isFront = _controller?.description.lensDirection == CameraLensDirection.front;
+    final bool hasUltraWide = !isFront && _minZoom < 0.95;
+
+    final List<double> presets = [
+      if (hasUltraWide) double.parse(_minZoom.toStringAsFixed(1)),
+      1.0,
+      if (_maxZoom >= 2.0) 2.0,
+    ];
+
+    int activeIndex = 0;
+    double bestDiff = double.infinity;
+    for (int i = 0; i < presets.length; i++) {
+      final double diff = (_currentZoom - presets[i]).abs();
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        activeIndex = i;
+      }
+    }
+
+    String formatZoomLabel(double preset, bool isActive) {
+      if (isActive && (_currentZoom - preset).abs() >= 0.08) {
+        return '${_currentZoom.toStringAsFixed(1)}x';
+      }
+      if (preset < 1.0) {
+        final String s = preset.toStringAsFixed(1);
+        return isActive ? '${s}x' : s;
+      }
+      final String s = preset.toStringAsFixed(0);
+      return isActive ? '${s}x' : s;
+    }
 
     return Center(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onHorizontalDragUpdate: (details) {
           final double delta = details.delta.dx * 0.025;
-          final double newZoom = (_currentZoom + delta).clamp(_minZoom, _maxZoom);
+          final double minZ = isFront ? 1.0 : _minZoom;
+          final double newZoom = (_currentZoom + delta).clamp(minZ, _maxZoom);
           _setZoom(newZoom);
         },
-        onTap: () {
-          double nextZoom = 1.0;
-          if (_currentZoom < 1.4) {
-            nextZoom = 2.0.clamp(_minZoom, _maxZoom);
-          } else if (_currentZoom < 2.4) {
-            nextZoom = 3.0.clamp(_minZoom, _maxZoom);
-          } else if (_minZoom < 0.9) {
-            nextZoom = _minZoom;
-          } else {
-            nextZoom = 1.0;
-          }
-          _setZoom(nextZoom);
-        },
         child: Container(
-          width: 72,
-          color: Colors.transparent,
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: Column(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+          decoration: BoxDecoration(
+            color: isDark ? Colors.black.withOpacity(0.35) : Colors.black.withOpacity(0.08),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Row(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Text(
-                '${_currentZoom.toStringAsFixed(1)}x',
-                style: GoogleFonts.outfit(
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold,
-                  color: activeColor,
-                  letterSpacing: 0.3,
-                  height: 1.1,
-                  shadows: isDark
-                      ? const [Shadow(offset: Offset(0, 1), blurRadius: 2, color: Colors.black54)]
-                      : null,
+            children: List.generate(presets.length, (i) {
+              final double preset = presets[i];
+              final bool isActive = i == activeIndex;
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _setZoom(preset),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  curve: Curves.easeOut,
+                  margin: const EdgeInsets.symmetric(horizontal: 2),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isActive ? 9 : 7,
+                    vertical: 4,
+                  ),
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 24),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: isActive ? activeColor : Colors.transparent,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    formatZoomLabel(preset, isActive),
+                    style: GoogleFonts.outfit(
+                      fontSize: isActive ? 11.5 : 10.5,
+                      fontWeight: isActive ? FontWeight.bold : FontWeight.w500,
+                      color: isActive ? Colors.white : inactiveColor.withOpacity(0.85),
+                      height: 1.0,
+                    ),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 3),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Container(
-                    width: 1.2,
-                    height: 3,
-                    decoration: BoxDecoration(
-                      color: inactiveColor.withOpacity(0.25),
-                      borderRadius: BorderRadius.circular(1),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 1.2,
-                    height: 5,
-                    decoration: BoxDecoration(
-                      color: inactiveColor.withOpacity(0.40),
-                      borderRadius: BorderRadius.circular(1),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 1.4,
-                    height: 7.5,
-                    decoration: BoxDecoration(
-                      color: inactiveColor.withOpacity(0.65),
-                      borderRadius: BorderRadius.circular(1),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 1.8,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      color: activeColor,
-                      borderRadius: BorderRadius.circular(1),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 1.4,
-                    height: 7.5,
-                    decoration: BoxDecoration(
-                      color: inactiveColor.withOpacity(0.65),
-                      borderRadius: BorderRadius.circular(1),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 1.2,
-                    height: 5,
-                    decoration: BoxDecoration(
-                      color: inactiveColor.withOpacity(0.40),
-                      borderRadius: BorderRadius.circular(1),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 1.2,
-                    height: 3,
-                    decoration: BoxDecoration(
-                      color: inactiveColor.withOpacity(0.25),
-                      borderRadius: BorderRadius.circular(1),
-                    ),
-                  ),
-                ],
-              ),
-            ],
+              );
+            }),
           ),
         ),
       ),

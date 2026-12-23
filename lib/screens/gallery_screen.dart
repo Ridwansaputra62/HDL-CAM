@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:share_plus/share_plus.dart';
+import 'package:hdl_cam/core/services/media_share_service.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:google_fonts/google_fonts.dart';
@@ -184,10 +184,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
         .toList();
     if (selectedPhotos.isEmpty) return;
 
-    final List<XFile> xFiles = selectedPhotos.map((p) => XFile(p.path)).toList();
     try {
-      await Share.shareXFiles(
-        xFiles,
+      await MediaShareService.shareFiles(
+        selectedPhotos.map((p) => p.path).toList(),
         sharePositionOrigin: shareOriginOf(context),
         text: 'Foto dari HDL-CAM 📸',
       );

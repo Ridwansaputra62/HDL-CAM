@@ -22,6 +22,7 @@ class PendingMediaItem {
   final List<double>? colorMatrix;
   final int orientationDegrees;
   final bool isFrontCamera;
+  final Uint8List? annotationOverlayBytes;
   bool isProcessing;
   String? finalFilePath;
 
@@ -41,6 +42,7 @@ class PendingMediaItem {
     this.colorMatrix,
     this.orientationDegrees = 0,
     this.isFrontCamera = false,
+    this.annotationOverlayBytes,
     this.isProcessing = true,
     this.finalFilePath,
   });
@@ -90,6 +92,7 @@ class WatermarkQueueService {
     List<double>? colorMatrix,
     int orientationDegrees = 0,
     bool isFrontCamera = false,
+    Uint8List? annotationOverlayBytes,
   }) {
     final String id = 'pending_photo_${DateTime.now().millisecondsSinceEpoch}_${rawFile.path.hashCode}';
     final item = PendingMediaItem(
@@ -108,6 +111,7 @@ class WatermarkQueueService {
       colorMatrix: colorMatrix,
       orientationDegrees: orientationDegrees,
       isFrontCamera: isFrontCamera,
+      annotationOverlayBytes: annotationOverlayBytes,
     );
 
     _queue.add(item);
@@ -196,7 +200,11 @@ class WatermarkQueueService {
           final File rawFile = File(item.tempFilePath);
           if (rawFile.existsSync()) {
             File? savedPhoto;
-            if (item.isWatermarkVisible || item.isFrontCamera || item.colorMatrix != null || item.orientationDegrees != 0) {
+            if (item.isWatermarkVisible ||
+                item.isFrontCamera ||
+                item.colorMatrix != null ||
+                item.orientationDegrees != 0 ||
+                item.annotationOverlayBytes != null) {
               savedPhoto = await WatermarkService.applyWatermarkAndSave(
                 imageFile: rawFile,
                 locationText: item.locationText,
@@ -209,6 +217,7 @@ class WatermarkQueueService {
                 orientationDegrees: item.orientationDegrees,
                 isFrontCamera: item.isFrontCamera,
                 drawWatermark: item.isWatermarkVisible,
+                annotationOverlayBytes: item.annotationOverlayBytes,
               );
             } else {
               // Save clean photo without watermark

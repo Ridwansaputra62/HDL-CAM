@@ -1,11 +1,15 @@
 package com.hdl.hdl_cam
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
 import androidx.media3.common.Effect
@@ -39,6 +43,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import android.view.PixelCopy
+import android.view.WindowManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -46,9 +51,42 @@ import android.os.Looper
 @OptIn(UnstableApi::class)
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.hdl.hdl_cam/video_watermark"
+    private val DEVICE_CHANNEL = "com.hdl.hdl_cam/device"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setKeepScreenOn" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    runOnUiThread {
+                        if (enabled) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+                    result.success(true)
+                }
+                "getUltraWideInfo" -> {
+                    try {
+                        result.success(getUltraWideCameraInfo())
+                    } catch (e: Exception) {
+                        result.success(
+                            mapOf(
+                                "hasLogicalZoomOut" to false,
+                                "minZoomRatio" to 1.0,
+                                "primaryCameraId" to "",
+                                "ultraWideCameraId" to "",
+                                "ultraWideZoomFactor" to 1.0
+                            )
+                        )
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -971,5 +1009,90 @@ class MainActivity: FlutterActivity() {
 
         android.util.Log.d("CollageVideo", "Extracted ${frames.size} moving frames for ${videoFile.name}")
         return frames
+    }
+
+    private fun getUltraWideCameraInfo(): Map<String, Any> {
+        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        var logicalZoomCameraId = ""
+        var bestMinZoomRatio = 1.0
+
+        data class BackLensCandidate(
+            val id: String,
+            val equivFocalMm: Double
+        )
+
+        val candidates = mutableListOf<BackLensCandidate>()
+
+        for (id in manager.cameraIdList) {
+            val chars = try {
+                manager.getCameraCharacteristics(id)
+            } catch (_: Exception) {
+                continue
+            }
+
+            val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: continue
+            if (facing != CameraCharacteristics.LENS_FACING_BACK) continue
+
+            val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+            if (!capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)) {
+                continue
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                if (zoomRange != null) {
+                    val lower = zoomRange.lower.toDouble()
+                    if (lower in 0.3..0.95 && lower < bestMinZoomRatio) {
+                        bestMinZoomRatio = lower
+                        logicalZoomCameraId = id
+                    }
+                }
+            }
+
+            val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            if (focalLengths != null && focalLengths.isNotEmpty() && sensorSize != null && sensorSize.width > 0f) {
+                val focal = focalLengths[0].toDouble()
+                // 35mm full-frame equivalent focal length (based on 36mm width)
+                val equivFocal = focal * (36.0 / sensorSize.width.toDouble())
+                if (equivFocal in 8.0..100.0) {
+                    candidates.add(BackLensCandidate(id, equivFocal))
+                }
+            }
+        }
+
+        val primaryCandidate = candidates.firstOrNull()
+        val primaryId = if (logicalZoomCameraId.isNotEmpty()) {
+            logicalZoomCameraId
+        } else {
+            primaryCandidate?.id ?: ""
+        }
+
+        var ultraWideId = ""
+        var ultraWideFactor = 1.0
+
+        if (bestMinZoomRatio < 0.95) {
+            // Round to clean 0.1 step (typically 0.5 or 0.6)
+            ultraWideFactor = kotlin.math.round(bestMinZoomRatio * 10.0) / 10.0
+        } else if (primaryCandidate != null && candidates.size > 1) {
+            val widest = candidates.minByOrNull { it.equivFocalMm }
+            if (widest != null && widest.id != primaryCandidate.id) {
+                val ratio = widest.equivFocalMm / primaryCandidate.equivFocalMm
+                // Genuine ultra-wide lens has significantly wider FOV (~0.5x–0.72x focal length)
+                if (ratio <= 0.75) {
+                    ultraWideId = widest.id
+                    val rawFactor = (kotlin.math.round(ratio * 10.0) / 10.0).coerceIn(0.5, 0.7)
+                    ultraWideFactor = rawFactor
+                }
+            }
+        }
+
+        return mapOf(
+            "hasLogicalZoomOut" to (bestMinZoomRatio < 0.95),
+            "minZoomRatio" to (if (bestMinZoomRatio < 0.95) ultraWideFactor else 1.0),
+            "primaryCameraId" to primaryId,
+            "ultraWideCameraId" to ultraWideId,
+            "ultraWideZoomFactor" to ultraWideFactor
+        )
     }
 }
